@@ -56,6 +56,13 @@ class OracleOverlayTextTests(unittest.TestCase):
     def test_file_does_not_load_without_the_wrapper_s_variable(self):
         self.assertRegex(self.text, r"(?m)^x-standalone-vm-only: \$\{BLUKIOS_STANDALONE_VM:\?")
 
+    def test_redis_password_is_not_a_process_argument(self):
+        command = self.blocks["shared-redis"].split("    command:\n")[1].split("    environment:\n")[0]
+        self.assertNotIn("${REDIS_PASSWORD", command)      # not expanded by Compose into the command
+        self.assertNotIn("--requirepass", command)         # not an argument of redis-server
+        self.assertIn('"$$REDIS_PASSWORD" > /tmp/redis.conf', command)
+        self.assertIn("exec docker-entrypoint.sh redis-server /tmp/redis.conf", command)
+
     def test_api_version_comes_from_the_environment_not_from_a_file_the_app_owns(self):
         self.assertIn("APP_VERSION: ${APP_VERSION:-}", self.blocks["api"])
         self.assertNotIn("volumes:", self.blocks["api"])
@@ -100,6 +107,10 @@ class OracleMergedConfigTests(unittest.TestCase):
     def test_no_network_is_external(self):
         self.assertEqual([name for name, network in self.config["networks"].items() if network.get("external")], [])
         self.assertNotIn("shared-infra-net", json.dumps(self.config["networks"]))
+
+    def test_redis_password_is_in_no_command(self):
+        commands = {name: json.dumps([service.get("command"), service.get("entrypoint"), service.get("healthcheck")]) for name, service in self.config["services"].items()}
+        self.assertEqual([name for name, command in commands.items() if REDIS_PASSWORD in command], [])
 
     def test_bare_compose_with_the_overlay_is_refused(self):
         result = self.render({})
