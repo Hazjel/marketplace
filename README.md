@@ -319,8 +319,10 @@ deploys: the tests and the production images come from GitHub Actions. Stages:
 GitHub Actions (`.github/workflows/ci.yml`) runs the same tests on every PR and push to
 `main`. It also builds the five production images for `linux/amd64` and `linux/arm64` (the
 arm64 legs natively on `ubuntu-24.04-arm`): a PR only builds them, a push to `main` pushes
-`ghcr.io/hazjel/marketplace-*:<sha>` and `:main` as multi-arch tags (job `Image manifests`;
-an image whose arm64 leg failed is still published for amd64). The frontend images take
+`ghcr.io/hazjel/marketplace-*:<sha>-<arch>`, and the job `Image manifests` joins them into
+the multi-arch tags `:<sha>` and `:main` only when both platforms were pushed (an image with
+one failed leg gets neither tag; Jenkins then builds it on the server, the Oracle VM does
+not deploy that commit). A failed image leg makes a PR's run red. The frontend images take
 their compose build args from repository **variables** (Settings → Secrets and variables →
 Actions → Variables): `MIDTRANS_CLIENT_KEY`, `REVERB_APP_KEY`, `BUYER_APP_URL`,
 `SELLER_APP_URL`. They are public values baked into the browser bundle, never secrets; a
@@ -334,15 +336,16 @@ operational detail not defined here.
 
 **Pull-based deploy (Oracle VM, no Jenkins).** `scripts/deploy-pull.sh`, started every
 5 minutes by `deploy/oracle/blukios-deploy.timer`, replaces stages 2 and 4 on the new VM.
-When `origin/main` is not the commit in `deployed-ok` and its GitHub Actions run is green
-(`ci/github-ci-status.sh`, one request per run), it pulls that commit's images, checks the
-commit out, runs `artisan migrate --force` (a failure stops before any container is
-touched), recreates the app containers and records the commit once `/api/health` reports it
-and both frontends serve its `build-commit.txt`. A red, running or unknown CI run deploys
-nothing; a missing image stops before the checkout changes; one run at a time (`flock`).
-GitHub stores no secret for the VM. The script refuses to run where the network
-`shared-infra-net` exists, i.e. on the current server. Regression tests:
-`ci/tests/test_deploy_pull.py`.
+When `origin/main` is not the commit in `/var/lib/blukios-deploy/deployed-ok` and its GitHub
+Actions run is green (`ci/github-ci-status.sh`, one request per run), it pulls that commit's
+images and runs `artisan migrate --force` from the new API image (its own code and vendor,
+nothing mounted). Only after that does it check the commit out, recreate the app containers
+and record the commit, once `/api/health` reports it and both frontends serve its
+`build-commit.txt` within 180 seconds. A red, running or unknown CI run deploys nothing; a
+missing image or a failed migration leaves checkout, version and containers as they were;
+one run at a time (`flock`); `--force` redeploys the recorded commit, CI still required.
+GitHub stores no secret for the VM, and the deploy state lives where only root can write.
+Regression tests: `ci/tests/test_deploy_pull.py`.
 
 ## Production deployment
 
@@ -351,13 +354,15 @@ Two paths exist during the move to an Oracle Cloud Always Free VM
 
 | | Current server (production until cutover) | Oracle VM (arm64, after cutover) |
 |---|---|---|
-| Compose files | `docker-compose.yml:docker-compose.prod.yml` | `docker-compose.yml:docker-compose.oracle.yml` |
+| Compose | `docker-compose.yml:docker-compose.prod.yml` | `sh deploy/oracle/compose.sh …` (adds `docker-compose.oracle.yml`) |
 | Datastores | shared, outside the project (`/opt/shared-infra`) | in the project: `shared-postgres`, `shared-mongo`, `shared-redis` |
 | Deploy | Jenkins `Deploy` stage | `scripts/deploy-pull.sh` on a systemd timer |
 | Images | `ghcr.io/hazjel/marketplace-*:<sha>` (amd64) | same tags (arm64) |
 
 `docker-compose.oracle.yml` must never be used on the current server: it reuses the
-container names of that host's shared datastores. Until cutover, Jenkins on the project's
+container names of that host's shared datastores. It does not load in a bare
+`docker compose` command, and its wrapper `deploy/oracle/compose.sh` refuses to run where
+the network `shared-infra-net` exists. Until cutover, Jenkins on the project's
 own server is the only path that serves users; `blukios.store` is served
 from there through a Cloudflare Tunnel. The old Netlify project from the "bluecommerce"
 days (`bluecommerce.netlify.app`) was deleted on 2026-10-03; it still built every push
@@ -372,7 +377,9 @@ Deploy on the current server is in-place, driven by the `Deploy` stage on `main`
   manual compose commands on the server, or the ops-scrape port bindings are dropped).
 - Only the application containers are rebuilt per deploy; PostgreSQL / MongoDB / Redis /
   Ollama are long-lived (started once, outside the deploy).
-- A failed migration aborts the deploy before any container is touched.
+- A failed migration aborts the deploy before any container is touched. On migration
+  failure the script skips container recreation. The live checkout and API version marker
+  have already changed. (The Oracle VM's `deploy-pull.sh` migrates before it changes either.)
 - Every merge to `main` deploys — including docs-only changes (the app
   containers are still rebuilt).
 - Post-deploy: the deployed working-tree SHA is checked against the tested commit,
@@ -380,11 +387,10 @@ Deploy on the current server is in-place, driven by the `Deploy` stage on `main`
   fails.
 
 On the Oracle VM the whole stack is one Compose project with a memory limit per service
-(8,576 MiB of the VM's 12 GB) and no published port except nginx on `127.0.0.1`. Set
-`COMPOSE_FILE=docker-compose.yml:docker-compose.oracle.yml` in that VM's `.env` so manual
-`docker compose` commands see the same stack as the deploy script. Run artisan commands
-there as `docker compose exec -u www-data api php artisan …`: a log file created by root
-blocks logging for the other containers until the next day.
+(8,576 MiB of the VM's 12 GB) and no published port except nginx on `127.0.0.1`. Every
+compose command there goes through `sh deploy/oracle/compose.sh`. Run artisan commands as
+`sh deploy/oracle/compose.sh exec -u www-data api php artisan …`: a log file created by
+root blocks logging for the other containers until the next day.
 
 ### Backups
 
@@ -393,8 +399,10 @@ Weekly, Sunday 02:20 (server cron). `scripts/backup-db.sh` dumps Blukios' own Po
 **restores the Postgres dump into a throwaway container** (same image, no network,
 removed afterwards; `shared-postgres` is not touched) before it counts. It also archives
 the uploaded files (`api-blue/storage/app/public` → `storage.tar.gz`, listed back before
-it counts). Only one backup
-is kept, `~/backups/blukios/latest/`: a verified run replaces it, a failed run leaves it.
+it counts) and writes `SHA256SUMS` over all of it. Only one backup
+is kept, `~/backups/blukios/latest/`: a verified run replaces it, a failed run leaves it,
+and two runs never overlap (`flock`). Exit status 3 means the backup is in place but
+`ops:backup-done` could not be recorded.
 The backup does **not** contain `.env`: keep a copy of `APP_KEY` yourself, without it the
 encrypted columns in the dump cannot be read. The same script runs unchanged on the Oracle
 VM (same container names).
@@ -408,6 +416,9 @@ was off), copying `latest/` to `%USERPROFILE%\backups\blukios` (log:
 `%USERPROFILE%\backups\blukios-pull.log`). It needs the laptop's SSH key for the
 server and Tailscale up. The server is the current one unless `-Remote user@host` (or the
 environment variable `BLUKIOS_BACKUP_REMOTE`) names another, as it will after the move.
+The laptop's copy is replaced only when every file matches the server's `SHA256SUMS`; a
+backup from before that file existed is taken only while the laptop holds no verified copy.
+The log says which, and why a copy was refused.
 
 Install on the server once, as the deploy user:
 
