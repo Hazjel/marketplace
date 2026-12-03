@@ -47,7 +47,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    mem_limit: 1024m
+    mem_limit: 768m
 
   shared-mongo:
     image: mongo:8
@@ -139,11 +139,12 @@ services:
     environment:
       # Two cores: a second parallel request only multiplies the context memory.
       OLLAMA_NUM_PARALLEL: "1"
-    mem_limit: 2560m
+    # qwen3:1.7b loaded measured 2.09 GiB (rehearsal, 2026-12-03).
+    mem_limit: 3072m
 
   chat-service:
     ports: !reset []
-    mem_limit: 1024m
+    mem_limit: 768m
 
   recommendation-service:
     ports: !reset []
