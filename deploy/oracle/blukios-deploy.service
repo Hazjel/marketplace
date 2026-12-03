@@ -1,0 +1,15 @@
+# Install: docs/oracle-migration.md, "Pull-based deploy". Runs as root because
+# the containers own api-blue/storage (where the deployed commit is recorded).
+[Unit]
+Description=Blukios pull-based deploy (scripts/deploy-pull.sh)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The production checkout. Change both paths together if it lives elsewhere.
+WorkingDirectory=/home/ubuntu/marketplace
+ExecStart=/bin/sh /home/ubuntu/marketplace/scripts/deploy-pull.sh
+# Pulling five images on a cold cache, then up to 3 min of health checks.
+TimeoutStartSec=30min
