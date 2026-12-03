@@ -317,7 +317,10 @@ deploys: the tests and the production images come from GitHub Actions. Stages:
    deployments may reuse a matching older frontend pair. Failed checks leave `deployed-ok` unchanged.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the same tests on every PR and push to
-`main`; on `main` it also builds and pushes the production images. The frontend images take
+`main`. It also builds the five production images for `linux/amd64` and `linux/arm64` (the
+arm64 legs natively on `ubuntu-24.04-arm`): a PR only builds them, a push to `main` pushes
+`ghcr.io/hazjel/marketplace-*:<sha>` and `:main` as multi-arch tags (job `Image manifests`;
+an image whose arm64 leg failed is still published for amd64). The frontend images take
 their compose build args from repository **variables** (Settings → Secrets and variables →
 Actions → Variables): `MIDTRANS_CLIENT_KEY`, `REVERB_APP_KEY`, `BUYER_APP_URL`,
 `SELLER_APP_URL`. They are public values baked into the browser bundle, never secrets; a
@@ -329,15 +332,39 @@ The repo ships an optional Jenkins container (`--profile cd`) for running this
 pipeline; how the production Jenkins controller is actually hosted is an
 operational detail not defined here.
 
+**Pull-based deploy (Oracle VM, no Jenkins).** `scripts/deploy-pull.sh`, started every
+5 minutes by `deploy/oracle/blukios-deploy.timer`, replaces stages 2 and 4 on the new VM.
+When `origin/main` is not the commit in `deployed-ok` and its GitHub Actions run is green
+(`ci/github-ci-status.sh`, one request per run), it pulls that commit's images, checks the
+commit out, runs `artisan migrate --force` (a failure stops before any container is
+touched), recreates the app containers and records the commit once `/api/health` reports it
+and both frontends serve its `build-commit.txt`. A red, running or unknown CI run deploys
+nothing; a missing image stops before the checkout changes; one run at a time (`flock`).
+GitHub stores no secret for the VM. The script refuses to run where the network
+`shared-infra-net` exists, i.e. on the current server. Regression tests:
+`ci/tests/test_deploy_pull.py`.
+
 ## Production deployment
 
-Jenkins on the project's own server is the only deploy path; `blukios.store` is served
+Two paths exist during the move to an Oracle Cloud Always Free VM
+([`docs/oracle-migration.md`](docs/oracle-migration.md)):
+
+| | Current server (production until cutover) | Oracle VM (arm64, after cutover) |
+|---|---|---|
+| Compose files | `docker-compose.yml:docker-compose.prod.yml` | `docker-compose.yml:docker-compose.oracle.yml` |
+| Datastores | shared, outside the project (`/opt/shared-infra`) | in the project: `shared-postgres`, `shared-mongo`, `shared-redis` |
+| Deploy | Jenkins `Deploy` stage | `scripts/deploy-pull.sh` on a systemd timer |
+| Images | `ghcr.io/hazjel/marketplace-*:<sha>` (amd64) | same tags (arm64) |
+
+`docker-compose.oracle.yml` must never be used on the current server: it reuses the
+container names of that host's shared datastores. Until cutover, Jenkins on the project's
+own server is the only path that serves users; `blukios.store` is served
 from there through a Cloudflare Tunnel. The old Netlify project from the "bluecommerce"
 days (`bluecommerce.netlify.app`) was deleted on 2026-10-03; it still built every push
 to this repo and used up the Netlify credits. Any other service connected to this repo
 (hosting, preview builds) belongs in this section.
 
-Deploy is in-place, driven by the `Deploy` stage on `main`:
+Deploy on the current server is in-place, driven by the `Deploy` stage on `main`:
 
 - `docker compose -p marketplace build/up -d api queue reverb scheduler frontend
   chat-service recommendation-service` + `--force-recreate nginx`, with
@@ -352,22 +379,35 @@ Deploy is in-place, driven by the `Deploy` stage on `main`:
   then the API must return `200` from `/api/health` within 3 minutes or the stage
   fails.
 
+On the Oracle VM the whole stack is one Compose project with a memory limit per service
+(8,960 MB of the VM's 12 GB) and no published port except nginx on `127.0.0.1`. Set
+`COMPOSE_FILE=docker-compose.yml:docker-compose.oracle.yml` in that VM's `.env` so manual
+`docker compose` commands see the same stack as the deploy script. Run artisan commands
+there as `docker compose exec -u www-data api php artisan …`: a log file created by root
+blocks logging for the other containers until the next day.
+
 ### Backups
 
 Weekly, Sunday 02:20 (server cron). `scripts/backup-db.sh` dumps Blukios' own Postgres
 (`blukios`, custom format) and Mongo (`blukios_mongo`, gzipped archive) databases and
 **restores the Postgres dump into a throwaway container** (same image, no network,
-removed afterwards; `shared-postgres` is not touched) before it counts. Only one backup
+removed afterwards; `shared-postgres` is not touched) before it counts. It also archives
+the uploaded files (`api-blue/storage/app/public` → `storage.tar.gz`, listed back before
+it counts). Only one backup
 is kept, `~/backups/blukios/latest/`: a verified run replaces it, a failed run leaves it.
+The backup does **not** contain `.env`: keep a copy of `APP_KEY` yourself, without it the
+encrypted columns in the dump cannot be read. The same script runs unchanged on the Oracle
+VM (same container names).
 Then `php artisan ops:backup-done`; `ops:check` emails `OPS_ALERT_EMAIL` once a day
 while no backup has succeeded for 170 hours (`OPS_BACKUP_STALE_HOURS`), including when
 the cron was never installed.
 
 The owner's laptop keeps the off-server copy: Task Scheduler task "Blukios backup pull"
 runs `scripts/pull-backup.ps1` on Mondays 10:00 (or at the next start-up if the laptop
-was off), copying `latest/` to `%USERPROFILE%ackupslukios` (log:
-`%USERPROFILE%ackupslukios-pull.log`). It needs the laptop's SSH key for the
-server and Tailscale up.
+was off), copying `latest/` to `%USERPROFILE%\backups\blukios` (log:
+`%USERPROFILE%\backups\blukios-pull.log`). It needs the laptop's SSH key for the
+server and Tailscale up. The server is the current one unless `-Remote user@host` (or the
+environment variable `BLUKIOS_BACKUP_REMOTE`) names another, as it will after the move.
 
 Install on the server once, as the deploy user:
 
