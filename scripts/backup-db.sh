@@ -5,6 +5,11 @@
 # Runs on the server from host cron, in the production checkout; see README "Backups".
 # Only ONE backup is kept, in $BACKUP_DIR/latest: each verified run replaces the
 # previous one. A run that fails leaves the previous backup untouched.
+# latest/SHA256SUMS lists every file, for whoever copies the backup away.
+#
+# Exit status: 0 backup in place and recorded; 3 backup in place, but the
+# application could not be told (ops:backup-done); anything else: no new
+# backup, the previous one is still there.
 #
 #   20 2 * * 0 cd ~/testingDeploy/marketplace && sh scripts/backup-db.sh >> ~/backups/blukios/backup.log 2>&1
 #
@@ -30,6 +35,19 @@ MONGO_CONTAINER="$(env_val DB_MONGO_HOST)";    MONGO_CONTAINER="${MONGO_CONTAINE
 MONGO_DB="$(env_val DB_MONGO_DATABASE)";       MONGO_DB="${MONGO_DB:-blukios_mongo}"
 MONGO_USER="$(env_val DB_MONGO_USERNAME)"
 MONGO_AUTH_DB="$(env_val DB_MONGO_AUTHENTICATION_DATABASE)"; MONGO_AUTH_DB="${MONGO_AUTH_DB:-admin}"
+
+mkdir -p "$BACKUP_DIR"
+# One run at a time: cron and a backup started by hand share .partial.
+exec 9> "$BACKUP_DIR/.lock"
+if ! flock -n 9; then
+    echo "backup lain sedang berjalan; tunggu sampai selesai" >&2
+    exit 1
+fi
+# A run that was killed between the two renames at the end left the good
+# backup in .previous: put it back before anything else.
+if [ ! -d "$BACKUP_DIR/latest" ] && [ -d "$BACKUP_DIR/.previous" ]; then
+    mv "$BACKUP_DIR/.previous" "$BACKUP_DIR/latest"
+fi
 
 work="$BACKUP_DIR/.partial"
 rm -rf "$work"   # leftover of a run that was killed
@@ -75,14 +93,28 @@ tar -czf "$work/storage.tar.gz" -C api-blue/storage/app public
 tar -tzf "$work/storage.tar.gz" > /dev/null
 
 date -Is > "$work/created_at"
+( cd "$work" && sha256sum postgres.dump mongo.archive.gz storage.tar.gz created_at > SHA256SUMS )
 
-# Verified: only now replace the old backup.
+# Verified: only now replace the old backup. If the new one cannot be moved
+# into place, the old one goes straight back.
 rm -rf "$BACKUP_DIR/.previous"
-[ -d "$BACKUP_DIR/latest" ] && mv "$BACKUP_DIR/latest" "$BACKUP_DIR/.previous"
-mv "$work" "$BACKUP_DIR/latest"
+if [ -d "$BACKUP_DIR/latest" ]; then
+    mv "$BACKUP_DIR/latest" "$BACKUP_DIR/.previous"
+fi
+if ! mv "$work" "$BACKUP_DIR/latest"; then
+    if [ -d "$BACKUP_DIR/.previous" ]; then
+        mv "$BACKUP_DIR/.previous" "$BACKUP_DIR/latest"
+    fi
+    echo "backup GAGAL dipasang; backup sebelumnya tetap di latest/" >&2
+    exit 1
+fi
 trap - EXIT
 rm -rf "$BACKUP_DIR/.previous"
-
-# Only a verified dump counts; ops:check emails when this goes stale (config/ops.php).
-docker exec -u www-data blue-api php artisan ops:backup-done
 echo "$(date -Is) backup selesai: $(du -sh "$BACKUP_DIR/latest" | cut -f1)"
+
+# The backup is in place whatever happens below. Only a verified dump counts;
+# ops:check emails when this goes stale (config/ops.php).
+if ! docker exec -u www-data blue-api php artisan ops:backup-done; then
+    echo "backup SUDAH terpasang, tetapi ops:backup-done gagal: ops:check akan menganggapnya basi" >&2
+    exit 3
+fi
