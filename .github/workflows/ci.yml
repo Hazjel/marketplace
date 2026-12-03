@@ -178,12 +178,17 @@ jobs:
               /opt/pip-audit/bin/pip-audit --path /usr/local/lib/python3.11/site-packages --desc $AUDIT_IGNORES
             '
 
-  # Phase 3: on pushes to main, build the production images and push them as
-  # ghcr.io/hazjel/marketplace-*:<sha>. Jenkins Deploy pulls them instead of
-  # building on the slow host and builds locally if a pull fails. Images hold
-  # no secrets (runtime config comes from .env via compose; .dockerignore
-  # excludes .env), and the packages are meant to be public so the server can
-  # pull anonymously. The frontend images take the build args of the compose
+  # Production images, one leg per image and platform. linux/arm64 builds
+  # natively on ubuntu-24.04-arm (free for public repos), not under QEMU: the
+  # Oracle VM is arm64, the current server amd64 (docs/oracle-migration.md).
+  # Pull requests only build, to show a change still builds on both platforms.
+  # Pushes to main push ghcr.io/hazjel/marketplace-*:<sha>-<arch>; the
+  # image-manifests job below joins the two into :<sha> and :main. Jenkins
+  # Deploy and scripts/deploy-pull.sh pull :<sha> instead of building on the
+  # host. Images hold no secrets (runtime config comes from .env via compose;
+  # .dockerignore excludes .env), and the packages are meant to be public so
+  # the servers can pull anonymously. The frontend images take the build args
+  # of the compose
   # services frontend / frontend-seller: literals are copied here, the values
   # compose reads from the server's .env come from repository variables
   # (Settings > Secrets and variables > Actions > Variables), which are public
@@ -192,9 +197,8 @@ jobs:
   # continue-on-error: an image problem must not read as a test failure, which
   # would block the deploy; Jenkins then just builds that image itself.
   images:
-    name: Image ${{ matrix.image }}
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    name: Image ${{ matrix.image }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     continue-on-error: true
     permissions:
@@ -203,7 +207,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: [amd64, arm64]
+        image:
+          - marketplace-api
+          - marketplace-chat-service
+          - marketplace-recommendation-service
+          - marketplace-frontend
+          - marketplace-frontend-seller
         include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
           - image: marketplace-api
             context: api-blue
           - image: marketplace-chat-service
@@ -226,6 +241,7 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name == 'push'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -267,19 +283,69 @@ jobs:
             echo BUILD_ARGS_EOF
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build and push ${{ matrix.image }}
+      - name: Build ${{ matrix.image }} (pushed on main only)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           # Same context and Dockerfile as docker-compose.yml's build: for this service.
           context: ${{ matrix.context }}
           # Empty (the step above is skipped) for the images without build args.
           build-args: ${{ steps.frontend.outputs.args }}
-          push: true
+          platforms: linux/${{ matrix.arch }}
+          push: ${{ github.event_name == 'push' }}
           provenance: false
-          tags: ghcr.io/hazjel/${{ matrix.image }}:${{ github.sha }}
+          tags: ghcr.io/hazjel/${{ matrix.image }}:${{ github.sha }}-${{ matrix.arch }}
           labels: org.opencontainers.image.source=https://github.com/Hazjel/marketplace
-          cache-from: type=gha,scope=prod-${{ matrix.image }}
-          cache-to: type=gha,scope=prod-${{ matrix.image }},mode=max
+          cache-from: type=gha,scope=prod-${{ matrix.image }}-${{ matrix.arch }}
+          # Pull requests read main's cache but do not write their own: PR
+          # caches would push main's out of the 10 GB the repository gets.
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,scope=prod-{0}-{1},mode=max', matrix.image, matrix.arch) || '' }}
+
+  # Joins the per-platform tags into one multi-arch tag per image. An image
+  # whose arm64 leg failed is still published for amd64 alone, so the current
+  # server keeps deploying from GHCR; one with no leg at all fails here.
+  image-manifests:
+    name: Image manifests
+    needs: images
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create :<sha> and :main from the per-platform tags
+        env:
+          REPO: ghcr.io/hazjel
+        run: |
+          failed=""
+          for image in marketplace-api marketplace-chat-service marketplace-recommendation-service marketplace-frontend marketplace-frontend-seller; do
+            refs=()
+            for arch in amd64 arm64; do
+              ref="$REPO/$image:$GITHUB_SHA-$arch"
+              if docker buildx imagetools inspect "$ref" > /dev/null 2>&1; then
+                refs+=("$ref")
+              else
+                echo "::warning::$ref was not pushed; $image is published without $arch"
+              fi
+            done
+            if [ "${#refs[@]}" -eq 0 ]; then
+              echo "::error::no platform image for $image"
+              failed=1
+              continue
+            fi
+            docker buildx imagetools create -t "$REPO/$image:$GITHUB_SHA" -t "$REPO/$image:main" "${refs[@]}" || failed=1
+          done
+          [ -z "$failed" ]
+
 
   secret-scan:
     name: Secret scan
