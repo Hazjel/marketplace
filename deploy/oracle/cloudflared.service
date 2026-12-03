@@ -1,0 +1,16 @@
+# Install: docs/oracle-migration.md, "Tunnel". The connector reads its token
+# from a file only root can read, so the token is on no command line and in
+# no shell history. Needs a cloudflared whose `tunnel run --help` lists
+# --token-file.
+[Unit]
+Description=Cloudflare Tunnel connector for Blukios
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run --token-file /etc/cloudflared/tunnel-token
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
