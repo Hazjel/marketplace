@@ -194,13 +194,14 @@ jobs:
   # (Settings > Secrets and variables > Actions > Variables), which are public
   # values baked into the browser bundle anyway. A missing variable fails that
   # leg instead of baking the compose default; Jenkins then builds it locally.
-  # continue-on-error: an image problem must not read as a test failure, which
-  # would block the deploy; Jenkins then just builds that image itself.
+  # continue-on-error on main only: there an image problem must not read as a
+  # test failure, which would block the deploy; Jenkins then just builds that
+  # image itself. On a pull request a leg that fails makes the run red.
   images:
     name: Image ${{ matrix.image }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    continue-on-error: true
+    continue-on-error: ${{ github.event_name == 'push' }}
     permissions:
       contents: read
       packages: write
@@ -300,9 +301,14 @@ jobs:
           # caches would push main's out of the 10 GB the repository gets.
           cache-to: ${{ github.event_name == 'push' && format('type=gha,scope=prod-{0}-{1},mode=max', matrix.image, matrix.arch) || '' }}
 
-  # Joins the per-platform tags into one multi-arch tag per image. An image
-  # whose arm64 leg failed is still published for amd64 alone, so the current
-  # server keeps deploying from GHCR; one with no leg at all fails here.
+  # Joins the per-platform tags into one multi-arch tag per image, and only
+  # when both platforms were pushed: :<sha> and :main never name an image that
+  # lacks linux/amd64 (the current server) or linux/arm64 (the Oracle VM). The
+  # per-platform tags stay in the registry either way. :main moves only after
+  # :<sha> was read back with both platforms. A failed image shows as this
+  # job's failure and as ::error lines; continue-on-error keeps the run green
+  # for the same reason as above, and scripts/deploy-pull.sh then finds no
+  # :<sha> and deploys nothing.
   image-manifests:
     name: Image manifests
     needs: images
@@ -322,30 +328,42 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # ci/tests/test_image_manifests.py runs this script against a stub docker.
       - name: Create :<sha> and :main from the per-platform tags
         env:
           REPO: ghcr.io/hazjel
         run: |
           failed=""
           for image in marketplace-api marketplace-chat-service marketplace-recommendation-service marketplace-frontend marketplace-frontend-seller; do
-            refs=()
+            sha_tag="$REPO/$image:$GITHUB_SHA"
+            missing=""
             for arch in amd64 arm64; do
-              ref="$REPO/$image:$GITHUB_SHA-$arch"
-              if docker buildx imagetools inspect "$ref" > /dev/null 2>&1; then
-                refs+=("$ref")
-              else
-                echo "::warning::$ref was not pushed; $image is published without $arch"
+              if ! docker buildx imagetools inspect "$sha_tag-$arch" > /dev/null 2>&1; then
+                echo "::error::$sha_tag-$arch was not pushed: $image gets no :$GITHUB_SHA and no :main"
+                missing=1
               fi
             done
-            if [ "${#refs[@]}" -eq 0 ]; then
-              echo "::error::no platform image for $image"
+            if [ -n "$missing" ]; then
               failed=1
               continue
             fi
-            docker buildx imagetools create -t "$REPO/$image:$GITHUB_SHA" -t "$REPO/$image:main" "${refs[@]}" || failed=1
+            if ! docker buildx imagetools create -t "$sha_tag" "$sha_tag-amd64" "$sha_tag-arm64"; then
+              failed=1
+              continue
+            fi
+            platforms=$(docker buildx imagetools inspect "$sha_tag" --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}')
+            both=1
+            for platform in linux/amd64 linux/arm64; do
+              case " $platforms " in *" $platform "*) ;; *) both="" ;; esac
+            done
+            if [ -z "$both" ]; then
+              echo "::error::$sha_tag lists '$platforms', not both platforms: :main is not moved"
+              failed=1
+              continue
+            fi
+            docker buildx imagetools create -t "$REPO/$image:main" "$sha_tag" || failed=1
           done
           [ -z "$failed" ]
-
 
   secret-scan:
     name: Secret scan
