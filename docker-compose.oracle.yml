@@ -12,8 +12,9 @@
 # Differences from docker-compose.yml + docker-compose.prod.yml:
 #   - the three datastores live in this project, on a network this file creates
 #   - no host ports except nginx on 127.0.0.1 (cloudflared on the host)
-#   - mem_limit on every service: 8960 MB in total, leaving about 3 GB of the
-#     12 GB for the OS, page cache and cloudflared (ci/tests checks the sum)
+#   - mem_limit on every service: 8576 MiB in total (under 9 GB in decimal and
+#     in binary units), leaving over 3 GB of the 12 GB for the OS, page cache
+#     and cloudflared (ci/tests/test_oracle_compose.py checks the sum)
 #   - no mongo-express, Jenkins or k6; no ops-scrape port bindings
 #
 # Needs Docker Compose >= 2.24 (!reset / !override).
@@ -127,13 +128,14 @@ services:
     mem_limit: 256m
 
   nginx:
-    mem_limit: 128m
-
-  frontend:
     mem_limit: 64m
+
+  # These two only copy the built files into a volume and then sleep.
+  frontend:
+    mem_limit: 32m
 
   frontend-seller:
-    mem_limit: 64m
+    mem_limit: 32m
 
   ollama:
     environment:
@@ -148,7 +150,7 @@ services:
 
   recommendation-service:
     ports: !reset []
-    mem_limit: 768m
+    mem_limit: 512m
 
   mongo-express: !reset null
   k6: !reset null

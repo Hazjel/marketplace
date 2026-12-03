@@ -55,7 +55,7 @@ serve traffic.
 | Block storage | 200 GB in total, boot volumes included | same |
 | Home region | Always Free compute exists only in the home region, chosen at sign-up and not changeable | same |
 | Idle reclaim | see [Idle reclaim](#idle-reclaim) | same |
-| Memory limits of the stack | 8,960 MB over 13 services | computed from the rendered config, Phase A |
+| Memory limits of the stack | 8,576 MiB (8.99 GB) over 13 services | computed from the rendered config, Phase A |
 | Idle footprint | about 0.75 GiB in containers without the chat model, 2.8 GiB with it | measured in rehearsal (amd64) |
 | Images | public on GHCR, pulled without login | pulled anonymously in rehearsal |
 | Compose | 2.24 or newer (`!reset`, `!override`) | rehearsal used 5.8.0 |
@@ -99,7 +99,7 @@ sudo apt-get update && sudo apt-get -y upgrade
 systemctl is-enabled unattended-upgrades
 apt-config dump APT::Periodic::Unattended-Upgrade   # expect "1"
 
-# Swap: 12 GB RAM and a stack limited to 8.96 GB leave room, but an OOM kill
+# Swap: 12 GB RAM and a stack limited to under 9 GB leave room, but an OOM kill
 # of Postgres is worse than a slow minute.
 sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile
 sudo mkswap /swapfile && sudo swapon /swapfile
@@ -197,7 +197,7 @@ docker compose config --services | sort | tr '\n' ' '
 # api chat-service frontend frontend-seller nginx ollama queue
 # recommendation-service reverb scheduler shared-mongo shared-postgres shared-redis
 docker compose config | grep -cE 'external: true|jenkins|k6|mongo-express'   # 0
-docker compose config | awk '/mem_limit:/ {gsub(/"/,"",$2); s+=$2} END {printf "%.2f GiB\n", s/1073741824}'   # 8.75 GiB
+docker compose config | awk '/mem_limit:/ {gsub(/"/,"",$2); s+=$2} END {printf "%.2f GB\n", s/1e9}'   # 8.99 GB
 ```
 
 ## 4. Datastores and a first copy of the data

@@ -380,7 +380,7 @@ Deploy on the current server is in-place, driven by the `Deploy` stage on `main`
   fails.
 
 On the Oracle VM the whole stack is one Compose project with a memory limit per service
-(8,960 MB of the VM's 12 GB) and no published port except nginx on `127.0.0.1`. Set
+(8,576 MiB of the VM's 12 GB) and no published port except nginx on `127.0.0.1`. Set
 `COMPOSE_FILE=docker-compose.yml:docker-compose.oracle.yml` in that VM's `.env` so manual
 `docker compose` commands see the same stack as the deploy script. Run artisan commands
 there as `docker compose exec -u www-data api php artisan …`: a log file created by root
