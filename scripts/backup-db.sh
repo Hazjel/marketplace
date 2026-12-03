@@ -1,6 +1,7 @@
 #!/bin/sh
 # Weekly dump of Blukios' own databases: Postgres `blukios` in shared-postgres and
-# Mongo `blukios_mongo` in shared-mongo (other teams' databases are not touched).
+# Mongo `blukios_mongo` in shared-mongo (other teams' databases are not touched),
+# plus the uploaded files (api-blue/storage/app/public), which are in neither.
 # Runs on the server from host cron, in the production checkout; see README "Backups".
 # Only ONE backup is kept, in $BACKUP_DIR/latest: each verified run replaces the
 # previous one. A run that fails leaves the previous backup untouched.
@@ -14,7 +15,7 @@
 # The owner's laptop pulls latest/ weekly (scripts/pull-backup.ps1), so a lost
 # server disk does not take the only copy with it.
 set -eu
-umask 077   # dumps hold buyers' names, addresses and phone numbers
+umask 077   # dumps hold buyers' names, addresses and phone numbers; uploads, their photos
 
 cd "$(dirname "$0")/.."
 BACKUP_DIR="${BACKUP_DIR:-$HOME/backups/blukios}"
@@ -67,6 +68,11 @@ printf "password: '%s'\n" "$(env_val DB_MONGO_PASSWORD | sed "s/'/''/g")" |
         --username="$MONGO_USER" --authenticationDatabase="$MONGO_AUTH_DB" \
         --db="$MONGO_DB" --archive --gzip > "$work/mongo.archive.gz"
 gzip -t "$work/mongo.archive.gz"
+
+# Uploaded files (product photos, store logos): the public disk nginx serves as
+# /storage. tar fails, and with it the run, if a file changes while it is read.
+tar -czf "$work/storage.tar.gz" -C api-blue/storage/app public
+tar -tzf "$work/storage.tar.gz" > /dev/null
 
 date -Is > "$work/created_at"
 
