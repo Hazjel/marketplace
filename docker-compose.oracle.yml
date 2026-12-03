@@ -1,13 +1,15 @@
 # Standalone production stack for ONE dedicated VM (Oracle Always Free,
 # A1.Flex 2 OCPU / 12 GB, arm64). Runbook: docs/oracle-migration.md.
 #
-#   COMPOSE_FILE=docker-compose.yml:docker-compose.oracle.yml   # in the VM's .env
+#   sh deploy/oracle/compose.sh <any docker compose command>
 #
 # NEVER use this file on the old shared server (100.77.244.19). It defines
 # containers named shared-postgres / shared-mongo / shared-redis on purpose, so
 # app config and scripts/backup-db.sh work unchanged; on that host those names
-# belong to other tenants' datastores. scripts/deploy-pull.sh refuses to run
-# where the network `shared-infra-net` exists.
+# belong to other tenants' datastores. Two guards: this file does not load
+# without the variable deploy/oracle/compose.sh sets (x-standalone-vm-only
+# below), and that wrapper refuses to run where the network `shared-infra-net`
+# exists.
 #
 # Differences from docker-compose.yml + docker-compose.prod.yml:
 #   - the three datastores live in this project, on a network this file creates
@@ -19,6 +21,10 @@
 #
 # Needs Docker Compose >= 2.24 (!reset / !override).
 name: marketplace
+
+# Compose interpolates this on every command, so a bare
+# `docker compose -f … -f docker-compose.oracle.yml …` stops before it does anything.
+x-standalone-vm-only: ${BLUKIOS_STANDALONE_VM:?docker-compose.oracle.yml is for the dedicated Oracle VM only. Run it through "sh deploy/oracle/compose.sh"; never on the shared server}
 
 # Same as docker-compose.prod.yml: daily JSON log files, 14 days, level info.
 x-prod-log-env: &prod-log-env
@@ -102,7 +108,27 @@ services:
   api:
     environment:
       <<: *prod-log-env
+      # What /api/health reports as "version": the commit this container was
+      # created for. deploy/oracle/compose.sh fills it from the deploy state,
+      # which only root can write; the application cannot change it.
+      APP_VERSION: ${APP_VERSION:-}
     mem_limit: 1280m
+
+  # One-off, started only by scripts/deploy-pull.sh: the migrations, run from
+  # the image about to be deployed (its own code and vendor/, no bind mount)
+  # before anything the running containers serve is changed.
+  migrate:
+    extends:
+      file: docker-compose.yml
+      service: api
+    profiles: ["deploy"]
+    image: ${MIGRATE_IMAGE:-marketplace-api}
+    container_name: blue-migrate
+    restart: "no"
+    user: www-data
+    entrypoint: ["php", "artisan", "migrate", "--force", "--no-interaction"]
+    volumes: !override []
+    mem_limit: 256m
 
   # queue, scheduler and reverb reuse the api image that deploy-pull.sh pulls
   # (one tag instead of four) and run as www-data, as in docker-compose.prod.yml.

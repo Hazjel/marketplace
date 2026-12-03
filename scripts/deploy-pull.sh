@@ -4,64 +4,96 @@
 # GitHub; GitHub holds no SSH key or any other secret for the VM.
 #
 # When origin/main is not the commit recorded as deployed AND its GitHub
-# Actions run is green: pull that commit's images, check the commit out,
-# migrate, recreate the app containers, and record the commit once the API and
-# both frontends serve it. A red, running or unknown CI run deploys nothing. A
-# step that fails exits non-zero and leaves the recorded commit unchanged, so
-# the next run tries again.
+# Actions run is green: pull that commit's images, migrate with the new API
+# image, and only then check the commit out, recreate the app containers, and
+# record the commit once the API and both frontends serve it. A red, running
+# or unknown CI run deploys nothing. A step that fails exits non-zero and
+# leaves the recorded commit unchanged, so the next run tries again.
 #
-# State (the same files the Jenkins Deploy stage writes):
-#   api-blue/storage/app/deployed-commit   what /api/health reports as "version"
-#   api-blue/storage/app/deployed-ok       the last commit verified as serving
+#   --force   deploy origin/main even when it is the recorded commit (after a
+#             `compose down`, for the cutover). CI must still be green; if it
+#             is not, nothing is deployed and the exit status is 1, because
+#             whoever typed --force expects the application to be up.
+#
+# State, in a directory only root can write ($STATE_DIRECTORY from the unit):
+#   deployed-ok       the last commit verified as serving
+#   deployed-commit   the checkout's commit; the API container is created
+#                     with it and reports it as "version" in /api/health
+#   lock              one deploy at a time (the cutover takes the same lock)
 #
 # The datastores are not touched here: they are started once, by hand.
 set -eu
 
 cd "$(dirname "$0")/.."
-export COMPOSE_FILE=docker-compose.yml:docker-compose.oracle.yml
 # The unit runs as root in a checkout that belongs to the login user.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
 
-state=api-blue/storage/app
+state=${STATE_DIRECTORY:-/var/lib/blukios-deploy}
 base=${HEALTH_BASE_URL:-http://127.0.0.1}
 images="api chat-service recommendation-service frontend frontend-seller"
 log() { echo "$(date -Is) $*"; }
+# Every compose call goes through the wrapper that refuses on the shared host.
+compose() { sh deploy/oracle/compose.sh "$@"; }
 
+# Writes $sha to the state file $1: a new file, then a rename.
+record() {
+    tmp=$(mktemp "$1.XXXXXX")
+    echo "$sha" > "$tmp"
+    chmod 644 "$tmp"   # compose.sh reads it as the login user
+    mv "$tmp" "$1"
+}
+
+# Seconds until $deadline, never negative.
+left() {
+    l=$(( deadline - $(date +%s) ))
+    [ "$l" -gt 0 ] || l=0
+    echo "$l"
+}
+# curl that takes at most 5 s and never more than the time left.
+fetch() {
+    t=$(left)
+    [ "$t" -le 5 ] || t=5
+    [ "$t" -ge 1 ] || return 1
+    curl -fs --max-time "$t" "$@"
+}
 serving() {
-    curl -fs --max-time 5 "$base/api/health" | grep -q "\"version\":\"$sha\"" &&
-        [ "$(curl -fs --max-time 5 "$base/build-commit.txt")" = "$sha" ] &&
-        [ "$(curl -fs --max-time 5 -H 'Host: seller.blukios.store' "$base/build-commit.txt")" = "$sha" ]
+    fetch "$base/api/health" | grep -q "\"version\":\"$sha\"" &&
+        [ "$(fetch "$base/build-commit.txt")" = "$sha" ] &&
+        [ "$(fetch -H 'Host: seller.blukios.store' "$base/build-commit.txt")" = "$sha" ]
 }
 
 # In a function so the shell has read all of it before `git reset` replaces
 # this file.
 main() {
+    force=""
+    [ "${1:-}" != --force ] || force=1
+
     # One deploy at a time; the kernel drops the lock when this process ends.
-    exec 9> .git/deploy-pull.lock
+    mkdir -p "$state"
+    exec 9> "$state/lock"
     if ! flock -n 9; then
         log "another deploy is running"
         exit 0
     fi
 
-    # docker-compose.oracle.yml reuses the container names of the old shared
-    # host's datastores, which belong to other tenants there.
-    if docker network inspect shared-infra-net > /dev/null 2>&1; then
-        log "shared-infra-net exists: this is the old shared host, not the Oracle VM. Refusing." >&2
-        exit 1
-    fi
+    # Stops here on the shared host, before anything else talks to Docker.
+    compose version > /dev/null
 
     # 9>&-: fetch starts `git maintenance --detach`, which would inherit the
     # lock and hold it after this script has ended (seen in rehearsal).
     git fetch --quiet origin main 9>&-
     sha=$(git rev-parse origin/main)
     deployed=$(cat "$state/deployed-ok" 2> /dev/null || true)
-    [ "$sha" != "$deployed" ] || exit 0
+    if [ "$sha" = "$deployed" ] && [ -z "$force" ]; then
+        exit 0
+    fi
 
     # One request per run: the timer is the poll loop. The copy of the status
     # script that answers is the deployed one, not the one about to arrive.
     verdict=$(BUILD_COMMIT="$sha" GHA_WAIT_FOR_RESULT="${GHA_WAIT_FOR_RESULT:-0}" sh ci/github-ci-status.sh)
     if [ "$verdict" != success ]; then
         log "GitHub CI for $sha: ${verdict:-no verdict}. Not deploying."
+        [ -z "$force" ] || exit 1
         exit 0
     fi
 
@@ -71,51 +103,51 @@ main() {
         docker pull -q "ghcr.io/hazjel/marketplace-$image:$sha"
     done
 
-    git reset --quiet --hard "$sha"
-    echo "$sha" > "$state/deployed-commit.tmp"
-    mv "$state/deployed-commit.tmp" "$state/deployed-commit"
-
-    # ./api-blue is bind-mounted, so the new code is already live in the old
-    # containers: migrate now, and stop before touching them if that fails.
-    # As www-data: a log file created by root stops php-fpm, the queue and the
-    # scheduler from logging until the next day's file.
-    if [ -n "$(docker compose ps -q --status running api)" ]; then
-        if ! docker compose exec -T -u www-data api php artisan migrate --force --no-interaction; then
-            log "FAILED: migration; containers left as they were"
-            exit 1
-        fi
-    else
-        log "api is not running; its entrypoint migrates on start"
+    # Migrate with the new image: its own code and vendor/, no bind mount. The
+    # same step for a cold start and for an upgrade. If it fails, the checkout,
+    # the version marker and every running container are still the old ones.
+    if ! MIGRATE_IMAGE="ghcr.io/hazjel/marketplace-api:$sha" \
+        compose --profile deploy run --rm --no-deps -T migrate; then
+        log "FAILED: migration; checkout, version marker and containers are unchanged"
+        exit 1
     fi
 
-    # The vendor volume is filled from the image only when it is created.
-    if [ -n "$deployed" ] && ! git diff --quiet "$deployed" "$sha" -- api-blue/composer.lock; then
-        log "composer.lock changed: recreating the vendor volume"
-        docker compose rm -sf api queue reverb scheduler
-        docker volume rm marketplace_api_vendor
-    fi
-
+    # Everything the restart needs is in place before anything is stopped.
     for image in $images; do
         docker tag "ghcr.io/hazjel/marketplace-$image:$sha" "marketplace-$image"
     done
-    docker compose up -d --no-build api queue reverb scheduler frontend frontend-seller \
+
+    git reset --quiet --hard "$sha"
+    record "$state/deployed-commit"   # compose.sh hands it to the API container
+
+    # The vendor volume is filled from the image only when it is created. A
+    # run that died after removing it finds no volume here and carries on.
+    if [ -n "$deployed" ] && ! git diff --quiet "$deployed" "$sha" -- api-blue/composer.lock; then
+        log "composer.lock changed: recreating the vendor volume"
+        compose rm -sf api queue reverb scheduler
+        vendor=$(docker volume ls -q --filter 'name=^marketplace_api_vendor$')
+        [ -z "$vendor" ] || docker volume rm marketplace_api_vendor > /dev/null
+    fi
+
+    compose up -d --no-build api queue reverb scheduler frontend frontend-seller \
         chat-service recommendation-service ollama
     # nginx resolves its upstreams once, at start; the recreated ones moved.
-    docker compose up -d --no-build --force-recreate nginx
+    compose up -d --no-build --force-recreate nginx
 
-    i=0
+    # 180 s in total, however slowly the requests fail.
+    deadline=$(( $(date +%s) + 180 ))
     until serving; do
-        i=$((i + 1))
-        if [ "$i" -ge 36 ]; then
+        t=$(left)
+        if [ "$t" -le 0 ]; then
             log "FAILED: $sha is not serving after 3 minutes"
-            docker compose ps
+            compose ps
             exit 1
         fi
-        sleep 5
+        [ "$t" -le 5 ] || t=5
+        sleep "$t"
     done
 
-    echo "$sha" > "$state/deployed-ok.tmp"
-    mv "$state/deployed-ok.tmp" "$state/deployed-ok"
+    record "$state/deployed-ok"
     log "deployed $sha"
 
     # Only the registry names go; marketplace-* keeps the images. The prune
@@ -126,4 +158,4 @@ main() {
     docker image prune -f > /dev/null 2>&1 || true
 }
 
-main
+main "$@"

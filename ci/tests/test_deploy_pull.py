@@ -9,26 +9,51 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OLD = "a" * 40
 NEW = "b" * 40
+IMAGES = ["api", "chat-service", "recommendation-service", "frontend", "frontend-seller"]
+MIGRATE = "docker compose --profile deploy run --rm --no-deps -T migrate"
 
-# One executable stands in for git, docker, curl and sleep (by the name it is
-# called as). Every call is appended to $STUB/calls; answers come from files in
-# $STUB, so each test only writes the ones it wants to differ from "all good".
+# One executable stands in for git, docker, curl, sleep and date (by the name it
+# is called as). Every call is appended to $STUB/calls; answers come from files
+# in $STUB, so each test only writes the ones it wants to differ from "all
+# good". The clock is fake: only `sleep N` and a slow curl move it ($STUB/slow
+# holds the seconds a request takes before it fails, capped by its --max-time).
 STUB = r"""#!/bin/sh
 me=$(basename "$0")
-echo "$me $*" >> "$STUB/calls"
 val() { cat "$STUB/$1" 2> /dev/null || echo "$2"; }
+tick() { echo $(( $(val clock 1000) + $1 )) > "$STUB/clock"; }
+slow() {
+    [ -e "$STUB/slow" ] || return 0
+    prev=""
+    for arg in "$@"; do [ "$prev" != --max-time ] || limit=$arg; prev=$arg; done
+    took=$(cat "$STUB/slow")
+    [ "$took" -le "$limit" ] || took=$limit
+    tick "$took"
+    exit 28
+}
 case "$me $*" in
+    "date +%s") val clock 1000; exit 0 ;;
+    "date "*) PATH=${PATH#*:} exec date "$@" ;;   # the stub directory is the first entry
+esac
+echo "$me $*" >> "$STUB/calls"
+case "$me $*" in
+    "sleep "*) tick "$1" ;;
     "git fetch "*) [ ! -e "$STUB/background_gc" ] || /bin/sleep 3 > /dev/null 2>&1 & ;;
     "git rev-parse origin/main") val main_sha ;;
     "git diff "*) exit "$(val composer_diff_rc 0)" ;;
-    "docker network inspect shared-infra-net") exit "$(val old_host_rc 1)" ;;
+    "docker network ls "*) val shared_network ""; exit "$(val network_ls_rc 0)" ;;
     "docker pull "*) exit "$(val pull_rc 0)" ;;
-    "docker compose ps -q --status running api") val api_container abc123 ;;
-    "docker compose exec "*" migrate "*) exit "$(val migrate_rc 0)" ;;
+    "docker compose "*)
+        echo "env COMPOSE_FILE=${COMPOSE_FILE:-} BLUKIOS_STANDALONE_VM=${BLUKIOS_STANDALONE_VM:-} MIGRATE_IMAGE=${MIGRATE_IMAGE:-} APP_VERSION=${APP_VERSION:-}" >> "$STUB/calls"
+        case "$*" in
+            *" run "*" migrate") exit "$(val migrate_rc 0)" ;;
+            "compose up -d --no-build api "*) exit "$(val up_rc 0)" ;;
+        esac ;;
+    "docker volume ls "*) val vendor_volume marketplace_api_vendor ;;
+    "docker volume rm "*) [ -n "$(val vendor_volume present)" ] || { echo "Error: no such volume" >&2; exit 1; } ;;
     "curl "*api.github.com*) val github_body; exit "$(val github_rc 0)" ;;
-    "curl "*/api/health) printf '{"status":"ok","version":"%s","services":{"database":"connected"}}' "$(val health_version)" ;;
-    "curl "*seller.blukios.store*) val seller_version ;;
-    "curl "*/build-commit.txt) val buyer_version ;;
+    "curl "*/api/health) slow "$@"; printf '{"status":"ok","version":"%s","services":{"database":"connected"}}' "$(val health_version)" ;;
+    "curl "*seller.blukios.store*) slow "$@"; val seller_version ;;
+    "curl "*/build-commit.txt) slow "$@"; val buyer_version ;;
 esac
 exit 0
 """
@@ -45,18 +70,21 @@ class DeployPullTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.stub = Path(tmp.name) / "stub"
         self.repo = Path(tmp.name) / "repo"
-        self.state = self.repo / "api-blue" / "storage" / "app"
-        for d in (self.stub, self.repo / ".git", self.repo / "scripts", self.repo / "ci", self.state):
+        self.state = Path(tmp.name) / "state"       # stands in for /var/lib/blukios-deploy
+        self.app_storage = self.repo / "api-blue" / "storage" / "app"
+        for d in (self.stub, self.state, self.repo / ".git", self.app_storage):
             d.mkdir(parents=True)
         # The real scripts, unmodified, in a checkout-shaped directory.
-        for rel in ("scripts/deploy-pull.sh", "ci/github-ci-status.sh"):
+        for rel in ("scripts/deploy-pull.sh", "deploy/oracle/compose.sh", "ci/github-ci-status.sh"):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / rel).write_text(text, encoding="utf-8", newline="\n")
-        for name in ("git", "docker", "curl", "sleep"):
+        for name in ("git", "docker", "curl", "sleep", "date"):
             path = self.stub / name
             path.write_text(STUB, encoding="utf-8", newline="\n")
             path.chmod(0o755)
-        (self.state / "deployed-ok").write_text(OLD + "\n", encoding="utf-8")
+        for name in ("deployed-ok", "deployed-commit"):
+            (self.state / name).write_text(OLD + "\n", encoding="utf-8")
         # Default scenario: main moved to NEW, CI green, everything serves NEW.
         self.answer(main_sha=NEW, github_body=github_run("completed", "success"))
         self.answer(health_version=NEW, buyer_version=NEW, seller_version=NEW)
@@ -65,52 +93,73 @@ class DeployPullTests(unittest.TestCase):
         for name, value in files.items():
             (self.stub / name).write_text(str(value), encoding="utf-8", newline="\n")
 
-    def deploy(self):
-        env = dict(os.environ, STUB=str(self.stub), PATH=f"{self.stub}{os.pathsep}{os.environ['PATH']}")
-        result = subprocess.run(
-            ["sh", str(self.repo / "scripts" / "deploy-pull.sh")],
-            env=env, capture_output=True, text=True, timeout=60,
+    def run_script(self, rel, *args):
+        env = dict(
+            os.environ, STUB=str(self.stub), STATE_DIRECTORY=str(self.state),
+            PATH=f"{self.stub}{os.pathsep}{os.environ['PATH']}",
         )
+        result = subprocess.run(["sh", str(self.repo / rel), *args], env=env, capture_output=True, text=True, timeout=60)
         calls = self.stub / "calls"
         self.calls = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
         calls.unlink(missing_ok=True)
         self.output = result.stdout + result.stderr
         return result.returncode
 
-    def recorded(self):
-        return (self.state / "deployed-ok").read_text(encoding="utf-8").strip()
+    def deploy(self, *args):
+        return self.run_script("scripts/deploy-pull.sh", *args)
+
+    def state_file(self, name):
+        return (self.state / name).read_text(encoding="utf-8").strip()
+
+    def clock(self):
+        path = self.stub / "clock"
+        return int(path.read_text(encoding="utf-8")) if path.exists() else 1000
 
     def index(self, prefix):
         hits = [i for i, call in enumerate(self.calls) if call.startswith(prefix)]
         self.assertTrue(hits, f"no call starting with {prefix!r} in:\n" + "\n".join(self.calls))
         return hits[0]
 
+    def assertInOrder(self, *prefixes):
+        order = [self.index(prefix) for prefix in prefixes]
+        self.assertEqual(order, sorted(order), "\n".join(self.calls))
+
     def assertNoCall(self, *prefixes):
         hits = [call for call in self.calls if call.startswith(prefixes)]
         self.assertEqual(hits, [], self.output)
 
     def assertNothingDeployed(self):
-        self.assertNoCall("docker pull", "git reset", "docker tag", "docker compose")
-        self.assertEqual(self.recorded(), OLD)
+        self.assertNoCall("docker pull", "git reset", "docker tag", "docker compose up", "docker compose rm", MIGRATE)
+        self.assertEqual(self.state_file("deployed-ok"), OLD)
+        self.assertEqual(self.state_file("deployed-commit"), OLD)
 
     def test_green_run_deploys_and_records_the_commit(self):
         self.assertEqual(self.deploy(), 0, self.output)
-        self.assertEqual(self.recorded(), NEW)
-        self.assertEqual((self.state / "deployed-commit").read_text(encoding="utf-8").strip(), NEW)
-        pulled = [c.split(":")[-1] for c in self.calls if c.startswith("docker pull")]
-        self.assertEqual(pulled, [NEW] * 5)
-        # Images first, then the code, then the migration, then the containers.
-        order = [
-            self.index("docker pull"),
-            self.index(f"git reset --quiet --hard {NEW}"),
-            self.index("docker compose exec -T -u www-data api php artisan migrate --force"),
-            self.index("docker tag"),
-            self.index("docker compose up -d --no-build api queue reverb scheduler frontend"),
-            self.index("docker compose up -d --no-build --force-recreate nginx"),
-        ]
-        self.assertEqual(order, sorted(order), "\n".join(self.calls))
-        self.assertNoCall("docker volume rm", "docker compose rm")
+        self.assertEqual(self.state_file("deployed-ok"), NEW)
+        self.assertEqual(self.state_file("deployed-commit"), NEW)
+        pulled = [c.split(" ")[-1] for c in self.calls if c.startswith("docker pull")]
+        self.assertEqual(pulled, [f"ghcr.io/hazjel/marketplace-{image}:{NEW}" for image in IMAGES])
+        # Images, then the migration with the new image, then the code, then the containers.
+        self.assertInOrder(
+            "docker pull", MIGRATE, "docker tag", f"git reset --quiet --hard {NEW}",
+            "docker compose up -d --no-build api queue reverb scheduler frontend",
+            "docker compose up -d --no-build --force-recreate nginx",
+        )
+        self.assertEqual(
+            self.calls[self.index(MIGRATE) + 1],
+            "env COMPOSE_FILE=docker-compose.yml:docker-compose.oracle.yml BLUKIOS_STANDALONE_VM=1 "
+            f"MIGRATE_IMAGE=ghcr.io/hazjel/marketplace-api:{NEW} APP_VERSION={OLD}",
+        )
+        # The API container is created for the new commit, which /api/health then reports.
+        self.assertTrue(self.calls[self.index("docker compose up -d --no-build api") + 1].endswith(f"APP_VERSION={NEW}"))
+        # No migration inside a running container, no look at what is running first.
+        self.assertNoCall("docker compose exec", "docker compose ps", "docker volume rm", "docker compose rm")
         self.assertFalse([c for c in self.calls if "shared-postgres" in c or "shared-mongo" in c or "shared-redis" in c])
+
+    def test_root_writes_nothing_where_the_application_can_write(self):
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertEqual(list(self.app_storage.rglob("*")), [])
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), ["deployed-commit", "deployed-ok", "lock"])
 
     def test_red_run_deploys_nothing(self):
         self.answer(github_body=github_run("completed", "failure"))
@@ -135,24 +184,39 @@ class DeployPullTests(unittest.TestCase):
         self.assertNoCall("curl")
         self.assertNothingDeployed()
 
-    def test_missing_image_stops_before_the_checkout_changes(self):
+    def test_force_brings_the_recorded_commit_up_again_but_only_if_ci_is_green(self):
+        # After `compose down` (cutover) main is still the recorded commit.
+        self.answer(main_sha=OLD, health_version=OLD, buyer_version=OLD, seller_version=OLD)
+        self.assertEqual(self.deploy("--force"), 0, self.output)
+        self.assertInOrder("curl", "docker pull", MIGRATE, "docker compose up -d --no-build api", "docker compose up -d --no-build --force-recreate nginx")
+        self.assertEqual(self.state_file("deployed-ok"), OLD)
+        # Not green: nothing is deployed, and the operator who typed --force is told so.
+        for name, body in {"red": github_run("completed", "failure"), "still running": github_run("in_progress", "null")}.items():
+            with self.subTest(name):
+                self.answer(github_body=body)
+                self.assertEqual(self.deploy("--force"), 1, self.output)
+                self.assertIn("Not deploying", self.output)
+                self.assertNothingDeployed()
+
+    def test_missing_image_stops_before_anything_changes(self):
         self.answer(pull_rc=1)
         self.assertNotEqual(self.deploy(), 0)
-        self.assertNoCall("git reset", "docker tag", "docker compose")
-        self.assertEqual(self.recorded(), OLD)
+        self.index("docker pull")
+        self.calls = [c for c in self.calls if not c.startswith("docker pull")]
+        self.assertNothingDeployed()
 
-    def test_failed_migration_leaves_the_containers_untouched(self):
+    def test_failed_migration_leaves_code_marker_and_containers_as_they_were(self):
         self.answer(migrate_rc=1)
         self.assertNotEqual(self.deploy(), 0)
-        self.index("docker compose exec -T -u www-data api php artisan migrate")
-        self.assertNoCall("docker tag", "docker compose up", "docker compose rm", "docker volume")
-        self.assertEqual(self.recorded(), OLD)
+        self.index(MIGRATE)
+        self.assertNoCall("git reset", "docker tag", "docker compose up", "docker compose rm", "docker volume rm")
+        self.assertEqual(self.state_file("deployed-commit"), OLD)   # what /api/health keeps reporting
+        self.assertEqual(self.state_file("deployed-ok"), OLD)
 
     def test_second_run_exits_on_the_lock(self):
-        lock = self.repo / ".git" / "deploy-pull.lock"
         # One process (sh execs sleep) that holds the lock until it is killed.
         holder = subprocess.Popen(
-            ["sh", "-c", 'exec 9> "$0"; flock 9; echo held; exec sleep 30', str(lock)],
+            ["sh", "-c", 'exec 9> "$0"; flock 9; echo held; exec sleep 30', str(self.state / "lock")],
             stdout=subprocess.PIPE, text=True,
         )
         self.addCleanup(holder.communicate)
@@ -161,7 +225,7 @@ class DeployPullTests(unittest.TestCase):
         self.assertEqual(self.deploy(), 0, self.output)
         self.assertIn("another deploy is running", self.output)
         self.assertEqual(self.calls, [])
-        self.assertEqual(self.recorded(), OLD)
+        self.assertEqual(self.state_file("deployed-ok"), OLD)
 
     def test_git_background_maintenance_does_not_keep_the_lock(self):
         # `git fetch` leaves a detached child behind; it must not inherit the lock.
@@ -178,25 +242,72 @@ class DeployPullTests(unittest.TestCase):
                 self.answer(**{name: OLD})
                 self.assertNotEqual(self.deploy(), 0)
                 self.assertIn("is not serving after 3 minutes", self.output)
-                self.assertEqual(self.recorded(), OLD)
+                self.assertEqual(self.state_file("deployed-ok"), OLD)
+
+    def test_health_wait_ends_after_180_seconds_however_slow_the_requests_are(self):
+        cases = {
+            "every request hangs until its timeout": {"slow": 99},
+            "every request fails after 3 s": {"slow": 3},      # 180 is not a multiple of 3 + 5: the last sleep must be cut short
+            "requests answer at once": {"health_version": OLD},
+        }
+        for name, files in cases.items():
+            with self.subTest(name):
+                (self.stub / "slow").unlink(missing_ok=True)
+                self.answer(**{"clock": 1000, "health_version": NEW, **files})
+                self.assertNotEqual(self.deploy(), 0)
+                self.assertIn("is not serving after 3 minutes", self.output)
+                self.assertEqual(self.clock() - 1000, 180, self.output)
+                timeouts = [int(c.split("--max-time ")[1].split()[0]) for c in self.calls if c.startswith("curl -fs")]
+                sleeps = [int(c.split()[1]) for c in self.calls if c.startswith("sleep")]
+                self.assertTrue(timeouts and max(timeouts) <= 5 and min(timeouts) >= 1, timeouts)
+                self.assertTrue(sleeps and max(sleeps) <= 5 and min(sleeps) >= 1, sleeps)
 
     def test_refuses_to_run_on_the_old_shared_host(self):
-        self.answer(old_host_rc=0)
+        self.answer(shared_network="0123abcd")
         self.assertNotEqual(self.deploy(), 0)
         self.assertIn("shared-infra-net", self.output)
-        self.assertNoCall("git", "curl")
+        self.assertNoCall("git", "curl", "docker compose")
         self.assertNothingDeployed()
+
+    def test_compose_wrapper_guards_every_command(self):
+        wrapper = "deploy/oracle/compose.sh"
+        self.assertEqual(self.run_script(wrapper, "up", "-d", "shared-postgres"), 0, self.output)
+        self.assertEqual(self.calls[-2:], [
+            "docker compose up -d shared-postgres",
+            f"env COMPOSE_FILE=docker-compose.yml:docker-compose.oracle.yml BLUKIOS_STANDALONE_VM=1 MIGRATE_IMAGE= APP_VERSION={OLD}",
+        ])
+        for name, files in {
+            "shared host": {"shared_network": "0123abcd", "network_ls_rc": 0},
+            "docker cannot tell": {"shared_network": "", "network_ls_rc": 1},
+        }.items():
+            with self.subTest(name):
+                self.answer(**files)
+                self.assertNotEqual(self.run_script(wrapper, "down"), 0)
+                self.assertNoCall("docker compose")
 
     def test_changed_composer_lock_recreates_the_vendor_volume_before_up(self):
         self.answer(composer_diff_rc=1)
         self.assertEqual(self.deploy(), 0, self.output)
         self.index(f"git diff --quiet {OLD} {NEW} -- api-blue/composer.lock")
-        order = [
-            self.index("docker compose rm -sf api queue reverb scheduler"),
-            self.index("docker volume rm marketplace_api_vendor"),
-            self.index("docker compose up -d"),
-        ]
-        self.assertEqual(order, sorted(order), "\n".join(self.calls))
+        # The images are tagged before anything is stopped.
+        self.assertInOrder(
+            "docker tag", "docker compose rm -sf api queue reverb scheduler",
+            "docker volume rm marketplace_api_vendor", "docker compose up -d",
+        )
+
+    def test_run_after_an_interrupted_vendor_refresh_still_brings_the_app_up(self):
+        # First run: volume removed, then `up` fails. The recorded commit stays
+        # OLD, so the next run sees the composer.lock change again.
+        self.answer(composer_diff_rc=1, up_rc=1)
+        self.assertNotEqual(self.deploy(), 0)
+        self.index("docker volume rm marketplace_api_vendor")
+        self.assertEqual(self.state_file("deployed-ok"), OLD)
+        # Second run: the volume is already gone.
+        self.answer(up_rc=0, vendor_volume="")
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertNoCall("docker volume rm")
+        self.index("docker compose up -d --no-build api")
+        self.assertEqual(self.state_file("deployed-ok"), NEW)
 
 
 if __name__ == "__main__":
