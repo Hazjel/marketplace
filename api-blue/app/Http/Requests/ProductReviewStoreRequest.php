@@ -20,6 +20,9 @@ class ProductReviewStoreRequest extends FormRequest
             'rating' => 'required|integer|min:1|max:5',
             'review' => 'nullable|string',
             'is_anonymous' => 'nullable|boolean',
+            // The controller stores the uploaded files, so `attachments` must be the
+            // file list: a text field of that name would skip the rule below.
+            'attachments' => 'nullable|array',
             'attachments.*' => 'nullable|file|mimes:jpg,jpeg,png,mp4,mov|max:10240',
         ];
     }
