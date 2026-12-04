@@ -10,8 +10,9 @@ The work has two phases:
 - **Phase A (repository only):** the Phase A implementation is present: the
   standalone compose stack, multi-arch images, the pull-based deploy, backups
   that include uploaded files, and this runbook. Both architectures built in
-  CI. A1 runtime, post-merge manifests and the full green CI gate remain to
-  be verified.
+  CI for the pushed PR head `6024a8f` (run 47195318341, ten image jobs).
+  Later commits, the post-merge registry manifests, the A1 runtime and the
+  full green CI gate remain to be verified.
 - **Phase B (owner, each step approved separately):** create the VM and the
   tunnel, copy the data, cut over.
 
@@ -62,7 +63,7 @@ them was ever started.
 | Block storage | 200 GB in total, boot volumes included | same |
 | Home region | Always Free compute exists only in the home region, chosen at sign-up and not changeable | same |
 | Idle reclaim | see [Idle reclaim](#idle-reclaim) | same |
-| Memory limits of the stack | 8,576 MiB (8.99 GB) over 13 services | computed from the rendered config, Phase A |
+| Memory limits of the stack | 8,448 MiB (8.86 GB) over the 13 services that always run; 8,576 MiB (8.99 GB) while a deploy's migration container runs next to them | computed from the rendered config, with and without `--profile deploy`, Phase A |
 | Idle footprint | about 0.75 GiB in containers without the chat model, 2.8 GiB with it | measured in rehearsal (amd64) |
 | Images | public on GHCR, pulled without login | pulled anonymously in rehearsal |
 | Compose | tested with 5.8.0 and 5.6.1 only. The overlay uses `!reset` and `!override`, which Compose documents from 2.24.0; no 2.x version was tried | rehearsal |
@@ -195,6 +196,24 @@ The backup does not contain either file (owner decision 2026-12-03). Keep
 your own copy of both, at least of `APP_KEY`, somewhere that is not this
 VM.
 
+**Rehearsal values first.** From the first copy of the data (section 4) to
+step 7 of the cutover, the VM holds real customers' data without being
+production. It runs the scheduler and the queue like production does, so
+anything it could send must have nowhere to go. Until step 7:
+
+| Variable | Rehearsal value | Why |
+|---|---|---|
+| `MAIL_HOST`, `MAIL_PORT` | `127.0.0.1`, `1025` (nothing listens there) | no mail to customers from the copy |
+| `MAIL_USERNAME`, `MAIL_PASSWORD`, `OPS_ALERT_EMAIL` | empty | no SMTP login, no alert mail |
+| `MIDTRANS_SERVER_KEY` | `SB-Mid-server-rehearsal` (Compose requires a value) | no call that Midtrans accepts |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `KOMERCE_API_KEY`, `KEY_RAJA_ONGKIR` | empty | no provider acts for the copy |
+| `api-blue/.env` | a copy of `api-blue/.env.example`, not the production file | it is where `FIREBASE_CREDENTIALS` and the other provider settings live |
+
+`APP_KEY` is the production one from the start (the restored data needs it).
+The production values of the table above go in at step 7 of section 7, not
+before. Section 6 has the command that shows the rehearsal values are in
+effect.
+
 Check the stack renders, and that it is the right stack:
 
 **Phase A, run in rehearsal** (with throwaway secrets).
@@ -204,114 +223,99 @@ sh deploy/oracle/compose.sh config --services | sort | tr '\n' ' '
 # api chat-service frontend frontend-seller nginx ollama queue
 # recommendation-service reverb scheduler shared-mongo shared-postgres shared-redis
 sh deploy/oracle/compose.sh config | grep -cE 'external: true|jenkins|k6|mongo-express' || true   # 0
-sh deploy/oracle/compose.sh config | awk '/mem_limit:/ {gsub(/"/,"",$2); s+=$2} END {printf "%.2f GB\n", s/1e9}'   # 8.99 GB
+sh deploy/oracle/compose.sh config | awk '/mem_limit:/ {gsub(/"/,"",$2); s+=$2} END {printf "%.2f GB\n", s/1e9}'   # 8.86 GB
+sh deploy/oracle/compose.sh --profile deploy config | awk '/mem_limit:/ {gsub(/"/,"",$2); s+=$2} END {printf "%.2f GB\n", s/1e9}'   # 8.99 GB, during a deploy
 docker compose -f docker-compose.yml -f docker-compose.oracle.yml config > /dev/null   # must FAIL: "Run it through …compose.sh"
 ```
 
-## 4. Datastores and a first copy of the data
+## 4. A first copy of the data (rehearsal)
 
-Do this once as a rehearsal, days before the cutover, with a normal weekly
-backup; the cutover repeats it with a final one. **Every copy goes into a
-directory of its own, named after that backup's `created_at`. A directory
-is never reused**: copying a second backup onto an existing directory is how
-an old dump gets restored by mistake.
+Do this once, days before the cutover, with a backup of the running site;
+the cutover (section 7) repeats it with a final one, taken while the source
+is frozen. **Every copy goes into a directory of its own, named after that
+backup's `created_at`, and a directory is never reused**: copying a second
+backup onto an existing directory is how an old dump gets restored by
+mistake. From the backup to the restore, each step is one command that
+either prints its `OK` line or stops; nothing here goes on after a `STOP`.
 
-On the **current server**, the backup script now also archives the uploaded
-files and writes `SHA256SUMS`. It gets there with the next deploy after the
-merge.
+**Before any production data reaches the VM**, the VM's `.env` holds the
+rehearsal values of section 3 and nothing public points at the VM (section
+6). The copy contains customers' names, addresses and phone numbers.
 
-**Phase B, not yet run** (the script itself ran in rehearsal).
+On the **current server**, take a backup that carries its own facts.
+`--with-facts` writes `facts.txt` (the row count of every table, the
+document count of every Mongo collection, path and SHA-256 of every upload)
+into the backup and lists it in `SHA256SUMS`, so the facts cannot belong to
+another backup. The script gets there with the next deploy after the merge.
+
+**Phase B, not yet run** (both scripts ran in rehearsal).
 
 ```bash
 # current server
-cd ~/testingDeploy/marketplace && sh scripts/backup-db.sh
-cat ~/backups/blukios/latest/created_at      # write this down: it names the backup
-ls ~/backups/blukios/latest                  # SHA256SUMS created_at mongo.archive.gz postgres.dump storage.tar.gz
+cd ~/testingDeploy/marketplace && sh deploy/oracle/snapshot.sh take
+# SNAPSHOT OK created_at=<value> stamp=<stamp>     <- write both down. Anything else: stop.
 ```
+
+`take` runs `scripts/backup-db.sh --with-facts` and accepts only a backup
+that this very run published: exit 0, or exit 3 (the backup is in place,
+only `ops:backup-done` failed; it says so). On any other exit the old
+backup is still in `latest/` and `take` prints `STOP`. On a site that is
+not frozen the facts are a few seconds younger than the dumps; if the
+restore below reports a difference for that reason, take another backup.
 
 Copy the files, not the directory, into a new directory on each side. The
 current server is reachable only over the admin's Tailscale, and its node
 key had expired on 2026-12-03: this step needs the admin first.
 
-**Phase B, not yet run.**
+**Phase B, not yet run.** One command, chained: a failed step ends it.
 
 ```bash
 # laptop (Git Bash). mkdir without -p: it must fail if the name is taken.
-stamp=$(ssh fatihtesting@100.77.244.19 cat backups/blukios/latest/created_at | tr -d ':+-' | cut -c1-15)
-mkdir "blukios-$stamp"
-scp 'fatihtesting@100.77.244.19:backups/blukios/latest/*' "blukios-$stamp/"
-ssh ubuntu@<vm-public-ip> "mkdir -m 700 restore-$stamp"
-scp "blukios-$stamp"/* "ubuntu@<vm-public-ip>:restore-$stamp/"
+stamp=<stamp from the line above>
+mkdir "blukios-$stamp" &&
+  scp 'fatihtesting@100.77.244.19:backups/blukios/latest/*' "blukios-$stamp/" &&
+  ssh ubuntu@<vm-public-ip> "mkdir -m 700 restore-$stamp" &&
+  scp "blukios-$stamp"/* "ubuntu@<vm-public-ip>:restore-$stamp/" &&
+  echo "COPY OK restore-$stamp"
 ```
 
-On the **VM**, check that what arrived is that backup, whole, before
-anything reads it. `created_at` must be the value written down above.
+On the **VM**, one command checks the copy, replaces whatever data the stack
+has, and compares the result with the backup's own facts. It runs as root
+(the containers own the upload directory) and holds the deploy lock from
+its first step to its last, so no deploy can start in between:
 
-**Phase A, run in rehearsal** (the directory was filled with `scp` from a
-local directory; a second `mkdir` of the same name failed, as intended).
+1. `created_at` in the directory equals the value given, and every file,
+   `facts.txt` included, matches `SHA256SUMS`. Otherwise it stops here and
+   nothing has been touched.
+2. The stack is stopped; its database, Mongo and Redis volumes and its
+   uploads are removed.
+3. Postgres, Mongo and Redis are started empty and the backup is restored.
+   No password is typed or passed as an argument (the Mongo one goes through
+   a file inside the container, removed afterwards).
+4. `snapshot-facts.sh` runs against the restored data and must equal
+   `facts.txt` line for line.
 
-```bash
-B=~/restore-<stamp>          # the directory just created; nothing else
-cat $B/created_at
-( cd $B && sha256sum -c SHA256SUMS )     # every line must end in ": OK"
-```
-
-Start only the datastores. The first start creates the database, the
-application role (owner of this instance) and the `cube` and
-`earthdistance` extensions.
-
-**Phase A, run in rehearsal.**
+**Phase A, run in rehearsal** (with a backup of the rehearsal's own data,
+copied with `scp` between two local directories).
 
 ```bash
 cd /home/ubuntu/marketplace
-sh deploy/oracle/compose.sh up -d shared-postgres shared-mongo shared-redis
-sh deploy/oracle/compose.sh ps        # all three "healthy"
-```
-
-Restore into the empty stores. The credentials are read inside the
-containers, from their own environment: none is typed, and none is a
-command-line argument (the Mongo one goes through a file in the container
-that is removed afterwards). The uploads are extracted as root, because the
-containers own that directory once they have run, and keep the owner they
-had in the archive.
-
-**Phase A, run in rehearsal** (with a backup of the rehearsal's own data;
-`mongorestore`'s arguments were read from `/proc` while it ran: no password).
-
-```bash
-docker exec -i shared-postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges --exit-on-error' < $B/postgres.dump
-docker exec shared-mongo sh -c 'umask 077; printf "password: %s\n" "$MONGO_INITDB_ROOT_PASSWORD" > /tmp/restore.yml'
-docker exec -i shared-mongo sh -c 'mongorestore --quiet --config /tmp/restore.yml -u "$MONGO_INITDB_ROOT_USERNAME" --authenticationDatabase admin --archive --gzip' < $B/mongo.archive.gz
-docker exec shared-mongo rm /tmp/restore.yml
-sudo tar -xzf $B/storage.tar.gz -C api-blue/storage/app
-```
-
-Verify against the source. `deploy/oracle/snapshot-facts.sh` prints the
-row count of every table, the document count of every Mongo collection, and
-the path and SHA-256 of every uploaded file. Run it on the source while the
-source is frozen (for this first copy: right after the backup, accepting
-that a busy site may differ by a few rows), bring the output over with the
-backup, run it on the VM **before the application is started**, and diff.
-
-**Phase A, run in rehearsal** (source and restored copy gave identical
-output; a changed upload, a deleted row and an added Mongo document each
-showed up in the diff).
-
-```bash
-# on the source, in its checkout (current server: ~/testingDeploy/marketplace)
-sh deploy/oracle/snapshot-facts.sh > ~/backups/blukios/latest/facts.txt   # travels with the backup; not in SHA256SUMS
-# on the VM
-sh deploy/oracle/snapshot-facts.sh > ~/facts-vm.txt
-diff $B/facts.txt ~/facts-vm.txt && echo "restore matches the source"
+sudo sh deploy/oracle/snapshot.sh restore ~/restore-<stamp> '<created_at>'
+# RESTORE OK created_at=<value>. The application is stopped; ...     Anything else: stop.
 stat -c '%u:%g %a %n' api-blue/storage/app/public    # 33:33, www-data in the containers
 ```
 
-What this does and does not show: these commands compare the row count of
-every table, the document count of every Mongo collection, and the path and
-content hash of every upload. They do not compare the contents of database
-rows or documents. Those are carried by `postgres.dump` and
-`mongo.archive.gz`, whose digests `sha256sum -c` checked above and which
-`pg_restore --exit-on-error` and `mongorestore` loaded without error.
+What `RESTORE OK` does and does not show: the row count of every table, the
+document count of every Mongo collection, and the path and content hash of
+every upload are the same as when the backup was taken. It does not compare
+the contents of database rows or documents. Those are carried by
+`postgres.dump` and `mongo.archive.gz`, whose digests were checked in step 1
+and which `pg_restore --exit-on-error` and `mongorestore` loaded without
+error.
+
+Redis starts empty. The queue was not copied (on a frozen source it is
+empty, section 7) and neither were the idempotency results (see
+[Idempotency results](#idempotency-results-in-redis)).
 
 `api-blue/storage/app/private` is not in the backup. No code wrote to it at
 `7d39b0c`; if `ls` shows files there on the current server, copy them by
@@ -337,7 +341,7 @@ GitHub's API and for `docker pull`).
 ```bash
 sudo cp deploy/oracle/blukios-deploy.service deploy/oracle/blukios-deploy.timer /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo sh scripts/deploy-pull.sh          # first deploy; pulls about 3 GB of images
+sudo sh scripts/deploy-pull.sh          # first deploy; pulls about 3 GB of images. After a restore: --force
 sudo cat /var/lib/blukios-deploy/deployed-ok    # the commit now serving
 sudo systemctl enable --now blukios-deploy.timer
 ```
@@ -369,7 +373,8 @@ sudo sh scripts/deploy-pull.sh --force       # bring the recorded commit up agai
 | nothing | `main` is the recorded commit. The script does not look at the containers: if they were stopped by hand, they stay stopped | nothing, or `--force` |
 | `GitHub CI for <sha>: failure. Not deploying.` | red run | fix `main`; the next green commit deploys |
 | `GitHub CI for <sha>: unavailable. Not deploying.` | still running, cancelled, or the API did not answer | wait; it asks again in 5 minutes |
-| `another deploy is running` | the lock is held | nothing |
+| `another deploy is running` | the lock is held (a deploy, or `snapshot.sh restore`). With `--force` the exit status is 1: nothing was done | the timer tries again by itself; by hand, wait and repeat |
+| `the database has no roles: seeding roles and permissions (ProductionSeeder)` | the database is a new, empty one (a rehearsal without a restore). Roles and permissions only, no account | nothing. On a restored production database this line must not appear |
 | exit 1 right after `deploying <sha>` | an image for that commit is not on GHCR | look at that commit's `Image …` jobs. A pull failure precedes checkout and container changes. Previously pulled layers may remain |
 | `FAILED: migration; checkout, version marker and containers are unchanged` | the migration failed, run from the new image | the old code keeps serving on the old schema, minus whatever the failed migration changed before it stopped. Fix forward on `main`; it is retried every 5 minutes until then |
 | `FAILED: <sha> is not serving after 3 minutes` | API or a frontend does not report that commit | `sh deploy/oracle/compose.sh ps`, `… logs --tail 50 api`; it retries by itself |
@@ -387,9 +392,15 @@ The unit runs as root. Files that git replaces in the checkout then belong
 to root: run git in that checkout with `sudo`, or leave it to the timer.
 
 The script recreates the application containers only. Postgres, Mongo and
-Redis are started once, by hand; a change to their definition needs
-`sh deploy/oracle/compose.sh up -d shared-postgres shared-mongo shared-redis`
-by hand, at a time of your choosing.
+Redis are started by `snapshot.sh restore` (or, for a stack without data, by
+`sh deploy/oracle/compose.sh up -d shared-postgres shared-mongo shared-redis`);
+a change to their definition needs that same command by hand, at a time of
+your choosing.
+
+On a database that has no roles at all, the deploy seeds roles and
+permissions (`ProductionSeeder`, no accounts) before it starts the
+application. The API's own first-start setup does not run on this stack:
+its marker file `api-blue/storage/.initialized` is tracked in git.
 
 Artisan by hand, always as `www-data`. A log file created by root stops
 php-fpm, the queue and the scheduler from logging until the next day's file
@@ -401,12 +412,41 @@ php-fpm, the queue and the scheduler from logging until the next day's file
 sh deploy/oracle/compose.sh exec -T -u www-data api php artisan migrate:status
 ```
 
-## 6. Tunnel
+## 6. Tunnel and access before the cutover
 
-**Phase B, not yet run.**
+**Phase B, not yet run**, except the one block labelled otherwise.
 
-Before changing anything, write down for `blukios.store` **and**
-`seller.blukios.store`, with a screenshot of each page:
+Until the cutover the VM holds a copy of production data and must not act
+for production. Two rules:
+
+- **Only the operator reaches it.** The VM's nginx listens on `127.0.0.1`.
+  Look at the rehearsal copy through an SSH forward, which needs nothing
+  from Cloudflare: `ssh -L 8080:127.0.0.1:80 ubuntu@<vm-public-ip>`, then
+  `http://localhost:8080` in the browser (seller app: a `Host` header, as
+  in section 8).
+- **Nothing leaves it.** The rehearsal `.env` of section 3 sends mail to a
+  port nobody listens on, has no alert address and no provider keys. Check
+  before the first deploy with data on the VM (values are shown only where
+  they are not secrets):
+
+  **Phase A, run in rehearsal** (with the rehearsal's values).
+
+  ```bash
+  sh deploy/oracle/compose.sh config | awk '
+    /^ +(MAIL_HOST|MAIL_PORT|OPS_ALERT_EMAIL): / { print $1, $2 }
+    /^ +(MAIL_PASSWORD|GOOGLE_CLIENT_SECRET|KOMERCE_API_KEY|KEY_RAJA_ONGKIR): / { print $1, ($2 == "\"\"" ? "empty" : "SET") }
+    /^ +MIDTRANS_SERVER_KEY: / { print $1, ($2 ~ /^SB-Mid-server-rehearsal/ ? "rehearsal placeholder" : "NOT the placeholder") }' | sort -u
+  # GOOGLE_CLIENT_SECRET: empty      KEY_RAJA_ONGKIR: empty      KOMERCE_API_KEY: empty
+  # MAIL_HOST: 127.0.0.1             MAIL_PASSWORD: empty        MAIL_PORT: "1025"
+  # MIDTRANS_SERVER_KEY: rehearsal placeholder                   OPS_ALERT_EMAIL: ""
+  ```
+
+  The scheduler and the queue run in the rehearsal too (the deploy starts
+  them): with those values a cancelled order or an `ops:check` alert on the
+  copy ends in the VM's log, not in a customer's inbox.
+
+Before changing anything in Cloudflare, write down for `blukios.store`
+**and** `seller.blukios.store`, with a screenshot of each page:
 
 1. The DNS record in the Cloudflare zone: type, name, target, proxied or not.
 2. The route in the tunnel that serves them today: hostname, path, service
@@ -427,6 +467,8 @@ Create the new tunnel and its connector:
 2. On the VM, install the `cloudflared` package for arm64 from Cloudflare's
    package repository, then give the connector its token in a file:
 
+   **Phase B, not yet run.**
+
    ```bash
    cloudflared tunnel run --help | grep -- --token-file    # must print the flag; if not, the package is too old
    sudo install -d -m 700 /etc/cloudflared
@@ -438,26 +480,35 @@ Create the new tunnel and its connector:
 
    (`systemd-analyze verify` passed on `cloudflared.service` in Phase A with
    a stand-in binary; the connector itself was never run.)
-3. Add one public hostname that is **not** a production name, for example
-   `oracle-test.blukios.store` → `http://localhost:80`. Use it for the smoke
-   checks in section 8. nginx answers any unknown host name with the buyer
-   app; the seller app is checked locally with a `Host` header.
+3. To see that the tunnel itself works, add one public hostname that is
+   **not** a production name, for example `oracle-test.blukios.store` →
+   `http://localhost:80`, and put it behind Cloudflare Access **before**
+   saving it: Zero Trust → Access → Applications → Add (self-hosted), that
+   hostname, one policy that allows the owner's e-mail address and nobody
+   else. Open it once, see the login page and then the shop; an anonymous
+   window must see the login page only. Nobody else can reach the copy
+   through it.
 
 Do not add the VM's connector to the current server's tunnel: Cloudflare
 would send part of the live traffic to the VM at once.
 
 ## 7. Cutover
 
-**Phase B, not yet run**, except the two blocks labelled otherwise. Pick a
-window with the owner; the site answers 503 on the API from step 3 to step
-10. In rehearsal the restore and first deploy took under two minutes with
-tiny data; allow 30 minutes.
+**Phase B, not yet run**, except the blocks labelled otherwise. Pick a
+window with the owner, at least 24 hours after the last checkout if that
+can be arranged (step 3 says why). The site answers 503 on the API from
+step 3 to step 10. In rehearsal the restore and first deploy took under two
+minutes with tiny data; allow 30 minutes.
+
+Each of steps 3, 4, 6 and 7 is one command that ends in an `OK` line or
+stops. Do not go on after a `STOP`, and do not repair by hand what a step
+refused: go to Rollback instead.
 
 1. **Freeze Jenkins (owner, in the Jenkins web UI; nothing over SSH).** Open
-   the Blukios job, wait until no build of it is running, then "Disable
-   Project". From here on the old server must not deploy: a deploy would
-   start its queue and scheduler again. The job stays disabled for the 14
-   days of section 10.
+   the Blukios job and click "Disable Project" **first**: from that moment no
+   new build can start. Then wait until the build that may be running has
+   finished. A deploy on the old server would start its queue and scheduler
+   again. The job stays disabled for the 14 days of section 10.
 2. **VM: stop deploys and wait for a running one.** Stopping the timer does
    not stop a deploy that has already started.
 
@@ -467,82 +518,82 @@ tiny data; allow 30 minutes.
    sudo systemctl stop blukios-deploy.timer
    until s=$(systemctl is-active blukios-deploy.service); [ "$s" = inactive ] || [ "$s" = failed ]; do sleep 5; done
    ```
+3. **Current server: freeze.** `deploy/oracle/freeze.sh` does, in this
+   order: maintenance mode (the API answers 503, so no request creates a
+   job; a Midtrans notification that arrives now gets 503, check the
+   Midtrans dashboard for unsent ones afterwards); stops the scheduler,
+   which dispatches jobs too; **drains the queue with a worker started with
+   `--force`**, because the regular worker pauses in maintenance mode and
+   waiting for it would never end; requires pending, delayed and reserved to
+   be 0; stops the worker and checks that neither container runs; and counts
+   the checkouts of the last 24 hours.
 
-   Then empty the rehearsal data while holding the deploy lock, as root (the
-   containers own the upload directory). `flock -n` fails at once if a
-   deploy still holds the lock: wait and repeat, do not remove the lock.
+   **Phase A, run in rehearsal** (on the rehearsal stack, starting with one
+   job waiting in the queue).
+
+   ```bash
+   cd ~/testingDeploy/marketplace     # the VM: /home/ubuntu/marketplace
+   sh deploy/oracle/freeze.sh; echo "exit $?"
+   # FROZEN: queue empty, workers stopped, no checkout in the last 24 hours      exit 0
+   ```
+
+   - `exit 0`: go on.
+   - `exit 4` (`FROZEN, BUT: n checkout(s) in the last 24 hours`): the
+     source is frozen, but customers who checked out in that time may still
+     retry and must get their first answer again. Read
+     [Idempotency results](#idempotency-results-in-redis) and decide there
+     before going on.
+   - anything else (`STOP: …`): not frozen. A job that will not finish, or a
+     delayed job, is a decision for the owner, not something to delete. The
+     old site comes back with the three commands at the top of section 9.
+
+   A container stopped by hand is not restarted by Docker; only a deploy
+   would start it, and Jenkins is frozen. Failed jobs are rows in Postgres:
+   they travel in the dump.
+4. **Current server: the final backup.**
+
+   **Phase A, run in rehearsal** (on the rehearsal stack; also with Mongo
+   stopped, which must print `STOP` and leave the older backup alone).
+
+   ```bash
+   sh deploy/oracle/snapshot.sh take
+   # SNAPSHOT OK created_at=<value> stamp=<stamp>      <- write both down
+   ```
+
+   Only that line means a backup of the frozen data exists. `STOP: …` means
+   `latest/` still holds an **older** backup: do not copy it.
+5. **Copy it into a new directory on each side** (the chained command of
+   section 4, with the new stamp). It must end in `COPY OK`. If `mkdir`
+   says the directory exists, the stamp is from an older backup: stop.
+6. **VM: replace the rehearsal data with the final backup.** One command:
+   it checks the copy against the `created_at` from step 4 and against
+   `SHA256SUMS`, and only then, holding the deploy lock throughout, stops
+   the stack, removes the rehearsal data, restores, and compares the result
+   with the backup's facts.
 
    **Phase A, run in rehearsal.**
 
    ```bash
    cd /home/ubuntu/marketplace
-   sudo flock -n /var/lib/blukios-deploy/lock sh -ec '
-     sh deploy/oracle/compose.sh down
-     docker volume rm marketplace_postgres_data marketplace_mongo_data marketplace_redis_data
-     find api-blue/storage/app/public -mindepth 1 ! -name .gitignore -delete
-   '
-   ```
-3. **Current server: stop writes and let the queue empty.** Maintenance mode
-   makes the API answer 503, so no request creates a job any more. A Midtrans
-   notification that arrives now gets 503; check the Midtrans dashboard for
-   unsent ones after the cutover.
-
-   **Phase B, not yet run.**
-
-   ```bash
-   cd ~/testingDeploy/marketplace
-   docker exec -u www-data blue-api php artisan down --retry=60
+   sudo sh deploy/oracle/snapshot.sh restore ~/restore-<stamp> '<created_at>'
+   # RESTORE OK created_at=<value>. The application is stopped; ...
    ```
 
-   The VM starts with an empty Redis and the backup does not carry the
-   queue. So the queue must be empty before the workers stop: repeat until
-   all three lines say 0 (the scheduler adds a heartbeat job every minute,
-   which the worker finishes within seconds).
+   A `STOP` before `RESTORE OK` after the data was removed leaves the VM
+   without data and the old server untouched: go to Rollback ("before step
+   9"), then find out why.
 
-   **Phase A, run in rehearsal** (against the rehearsal stack).
-
-   ```bash
-   docker exec -u www-data blue-api php artisan queue:monitor redis:default
-   #   Pending jobs ... 0     Delayed jobs ... 0     Reserved jobs ... 0
-   docker exec -u www-data blue-api php artisan queue:failed | tail -n 3   # failed jobs are rows in Postgres: they travel in the dump
-   ```
-
-   No code dispatched a delayed job at `7d39b0c`. If "Delayed jobs" is not 0,
-   stop here and report it: those jobs would be lost.
-
-   Then stop the scheduler first (it creates jobs), the queue second, and
-   check both stay stopped. A container stopped by hand is not restarted by
-   Docker; only a deploy would start it, and Jenkins is frozen.
-
-   **Phase B, not yet run.**
-
-   ```bash
-   export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
-   docker compose -p marketplace stop scheduler
-   docker exec -u www-data blue-api php artisan queue:monitor redis:default   # 0 0 0 once more
-   docker compose -p marketplace stop queue
-   docker ps --filter name=blue-queue --filter name=blue-scheduler --format '{{.Names}} {{.Status}}'   # prints nothing
-   ```
-4. **Current server: the final backup and the facts to compare with.**
-
-   **Phase B, not yet run.**
-
-   ```bash
-   sh scripts/backup-db.sh
-   cat ~/backups/blukios/latest/created_at        # write it down
-   sh deploy/oracle/snapshot-facts.sh > ~/backups/blukios/latest/facts.txt
-   ```
-5. **Copy it into a new directory and check it** (section 4: new `stamp`,
-   `mkdir` must succeed, `created_at` equals the value from step 4,
-   `sha256sum -c` all OK). If the directory name already exists, the stamp
-   is from an older backup: stop.
-6. **VM: restore and verify** (section 4, from "Start only the datastores"
-   to the `diff`). Any difference stops the cutover: go to Rollback.
-7. **VM: start the application on the recorded commit.** `main` has not
-   moved since the rehearsal, so a plain run would do nothing; `--force`
-   still checks CI, migrates and starts everything, and exits 1 if CI is
-   not green or GitHub did not answer. Then the gate: do not go on unless
-   the script exits 0 **and** all four lines below are printed.
+   If step 3 ended with `exit 4` and the decision was to carry the
+   idempotency results over, import them now
+   ([Idempotency results](#idempotency-results-in-redis)).
+7. **VM: production values, then start the application.** Replace the
+   rehearsal values in `.env` and `api-blue/.env` with the production ones
+   (section 3); from here on mail, alerts and providers are real. `main` has
+   not moved since the rehearsal, so a plain run would do nothing; `--force`
+   still checks CI, migrates and starts everything, and exits 1 if CI is not
+   green, GitHub did not answer, or another deploy holds the lock. The gate:
+   do not go on unless the script exits 0 **and** all four lines below are
+   printed.
 
    **Phase A, run in rehearsal** (stand-ins for GitHub's API and `docker pull`).
 
@@ -556,12 +607,13 @@ tiny data; allow 30 minutes.
    ```
 
    Load the chat model (section 5).
-8. **Smoke checks through the test hostname** (section 8).
+8. **Smoke checks** (section 8), through the SSH forward of section 6.
 9. **Switch the two production names, DNS only.** In the Cloudflare
    dashboard, for `blukios.store` and for `seller.blukios.store`: delete
    the DNS record noted in section 6, then add the name as a public hostname
    of `blukios-oracle` → `http://localhost:80` (this creates the new DNS
    record). **Do not remove either name from the old tunnel's routes.**
+   Remove the test hostname and its Access application.
 10. **Smoke checks again, through the real names.** Then
     `sudo systemctl start blukios-deploy.timer`.
 
@@ -571,7 +623,8 @@ that nothing can write to the old database by accident.
 
 ## 8. Smoke checks
 
-**Phase A, run in rehearsal** against `http://127.0.0.1`. The same checks
+**Phase A, run in rehearsal** against `http://127.0.0.1` (on the VM, or
+through the SSH forward of section 6 with `localhost:8080`). The same checks
 through a Cloudflare hostname have not been run.
 
 ```bash
@@ -602,7 +655,7 @@ were done through the API on the restored data.
 
 ## 9. Rollback
 
-**Phase B, not yet run.**
+**Phase B, not yet run**, except the block labelled otherwise.
 
 **Before step 9 of the cutover** nothing public has changed. On the current
 server:
@@ -619,29 +672,57 @@ is back as it was.
 
 **After step 9**, in this order:
 
-1. **Freeze the VM first**, so that nothing is written while the decision is
-   made and nothing after the copy is lost:
+1. **Stop deploys on the VM and wait for a running one.** After step 10 the
+   timer is running again; a deploy that is under way would start the
+   queue and the scheduler after they were stopped.
 
    ```bash
-   sudo systemctl stop blukios-deploy.timer
-   docker exec -u www-data blue-api php artisan down --retry=60
-   sh deploy/oracle/compose.sh stop scheduler queue
+   sudo systemctl disable --now blukios-deploy.timer
+   until s=$(systemctl is-active blukios-deploy.service); [ "$s" = inactive ] || [ "$s" = failed ]; do sleep 5; done
    ```
-2. **Decide what happens to what the VM accepted** (orders, payments,
+2. **Freeze the VM and take its backup, holding the deploy lock.** The same
+   two commands as on the way in: `freeze.sh` drains the queue before the
+   workers stop, so no accepted job is left out of the dump, and
+   `snapshot.sh take` accepts only the backup it just made. The lock is the
+   one the deploy takes: while this shell holds it, nothing can start the
+   application again. It stays held until Enter is pressed. **Press Enter
+   only when the whole rollback is finished** (after step 6).
+
+   **Phase A, run in rehearsal** (its input was closed there, so it did not
+   wait at the end).
+
+   ```bash
+   cd /home/ubuntu/marketplace
+   sudo flock -n /var/lib/blukios-deploy/lock sh -c '
+     sh deploy/oracle/freeze.sh; rc=$?
+     [ "$rc" = 0 ] || [ "$rc" = 4 ] || exit "$rc"
+     sh deploy/oracle/snapshot.sh take || exit 1
+     echo "The deploy lock is held. Press Enter only when the rollback is finished."; read -r _
+   '
+   ```
+
+   `flock -n` fails at once if a deploy still holds the lock: repeat step 1.
+   `freeze.sh` exit 4 here means the VM took checkouts; their idempotency
+   results are in the VM's Redis
+   ([Idempotency results](#idempotency-results-in-redis)).
+3. **Decide what happens to what the VM accepted** (orders, payments,
    uploads since step 9). Either the owner accepts losing it, or it is
-   carried back the way it came: `sh scripts/backup-db.sh` and
-   `snapshot-facts.sh` on the VM, restore into the shared instances on the
-   current server (this needs the admin; the commands of section 4 do not
-   apply there as written, because the instances are shared), compare the
-   facts. The longer the VM served, the more there is to carry back.
-3. **Point both names back.** For each name: delete the DNS record created
+   carried back: copy the backup from step 2 to the current server the way
+   it came (section 4), and restore it into the shared instances there. That
+   needs the admin, and `snapshot.sh restore` must **not** be used on that
+   server (it refuses there): the instances are shared. Compare with
+   `snapshot-facts.sh` on both sides afterwards. The longer the VM served,
+   the more there is to carry back.
+4. **Point both names back.** For each name: delete the DNS record created
    in step 9 and re-create the one noted in section 6 (same type, target
    and proxy setting). Check in the old tunnel that both routes are still
    exactly as noted; if one is missing, re-create it from the note (or have
    the admin do it) before going on.
-4. **Verify both names reach the current server, while it is still in
+5. **Verify both names reach the current server, while it is still in
    maintenance mode.** The request must show up in the old server's nginx
    log, for each name:
+
+   **Phase B, not yet run.**
 
    ```bash
    # laptop
@@ -649,9 +730,13 @@ is back as it was.
    # current server: two lines, one per name
    docker logs --since 2m blue-nginx 2>&1 | grep "rollback=<the number printed above>"
    ```
-5. **Only then open the current server**: start `queue` and `scheduler`,
-   `php artisan up`, and the owner enables the Jenkins job (the three
-   commands above). Leave the VM frozen.
+6. **Only then open the current server**: start `queue` and `scheduler`,
+   `php artisan up`, and the owner enables the Jenkins job (the commands at
+   the top of this section). Then press Enter in the shell of step 2. The VM
+   stays frozen and its timer disabled. Before the VM is ever used again it
+   needs a new restore, a deploy, and then
+   `sh deploy/oracle/compose.sh exec -T -u www-data api php artisan up`:
+   `freeze.sh` left it in maintenance mode, which a deploy does not undo.
 
 ## 10. After the cutover
 
@@ -701,6 +786,62 @@ Blukios' own things:
 
 Never stop, remove or reconfigure anything on that server that is not named
 `blue-*` or `marketplace_*`.
+
+## Idempotency results in Redis
+
+`POST /api/transaction` and `/api/transaction/checkout` require an
+`X-Idempotency-Key`. The answer to a successful one is kept in Redis for 24
+hours (`IdempotencyMiddleware`), so that a customer whose app retries gets
+the first answer again instead of a second order. The databases move with
+the backup; **Redis does not**. A retry that crosses the cutover would find
+no stored answer on the other side and be processed as a new checkout.
+
+Every stored answer belongs to a transaction created in the last 24 hours,
+so the gate reads the database, which needs no access to Redis: step 5 of
+`freeze.sh` counts them. (On the current server the Blukios Redis user may
+not list keys at all, see `docs/c2-1b-shared-redis-cutover.md`.)
+
+- **`freeze.sh` exit 0:** no checkout in the last 24 hours, nothing to
+  carry. This is the normal case to plan for: the shop had one active
+  product on 2026-12-03, and the window can be chosen.
+- **`freeze.sh` exit 4:** it printed how many checkouts and when the last
+  one was. Three ways on, the owner chooses, in this order of preference:
+  1. **Wait.** Leave the source frozen until 24 hours after the time it
+     printed, run `freeze.sh` again (every step can be repeated), go on at
+     exit 0. Safe, and long.
+  2. **Carry the results over**, with the time they have left. On the
+     source this needs a Redis user that may list keys (the admin's, on the
+     current server). Export after `freeze.sh`, import on the VM after
+     `snapshot.sh restore` and before the application starts:
+
+     **Phase A, run in rehearsal** (between the rehearsal stack's Redis
+     before and after a restore; then the same checkout request, with the
+     same key, was answered from the carried result:
+     `X-Idempotency-Replayed: true`. Without the import it was processed
+     again).
+
+     ```bash
+     # source: one RESTORE command per result, with its remaining life in ms.
+     # -n 1: the cache store is Redis database 1 (REDIS_CACHE_DB), not 0.
+     docker exec shared-redis sh -c 'redis-cli -n 1 --scan --pattern "*idempotency:*" | while read -r key; do
+         case "$key" in *[!A-Za-z0-9:._-]*) echo "UNEXPECTED KEY NAME, stop" >&2; exit 1 ;; esac
+         ttl=$(redis-cli -n 1 pttl "$key"); [ "$ttl" -gt 0 ] || continue
+         printf "RESTORE %s %s %s REPLACE\n" "$key" "$ttl" "$(redis-cli -n 1 --no-raw dump "$key")"
+       done' > ~/idempotency.redis
+     grep -c '^RESTORE ' ~/idempotency.redis      # the number of results; compare with what freeze.sh counted
+     # copy the file to the VM like the backup, then, on the VM:
+     docker exec -i shared-redis redis-cli -n 1 < ~/idempotency.redis | sort | uniq -c    # only "OK" lines
+     ```
+
+     The file holds customers' order answers: mode 600, and delete it on
+     both sides afterwards. `RESTORE` fails (`Bad data format`) if the
+     source's Redis is newer than the VM's 7.x; then this way is closed.
+  3. **Accept the risk in writing** for exactly the checkouts `freeze.sh`
+     counted: a customer whose app retries one of them within the rest of
+     its 24 hours gets a second order. A decision of the owner each time,
+     not a default.
+
+The same applies in the other direction on a rollback (section 9).
 
 ## Idle reclaim
 
@@ -772,6 +913,10 @@ Not part of this move:
   this instance and its Mongo user is root, as in local development. A
   runtime role limited to the Blukios databases, with the extensions created
   by a separate bootstrap credential, is its own task.
+- **API first-start marker.** `api-blue/storage/.initialized` is tracked, so
+  the API entrypoint never runs its first-time setup on a fresh checkout.
+  `deploy-pull.sh` covers the roles on this stack; removing the file from
+  git would change the current server's next start and is its own change.
 - **Secrets in container environments.** The datastore passwords are in the
   containers' environment (`docker inspect`), readable by root and the
   `docker` group, who can read `.env` anyway. They are on no command line.
