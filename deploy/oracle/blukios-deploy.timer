@@ -1,0 +1,10 @@
+[Unit]
+Description=Deploy Blukios when origin/main has a new green commit
+
+[Timer]
+OnBootSec=3min
+# Five minutes after the previous run ended, so runs never overlap.
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

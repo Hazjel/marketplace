@@ -1,0 +1,208 @@
+# Standalone production stack for ONE dedicated VM (Oracle Always Free,
+# A1.Flex 2 OCPU / 12 GB, arm64). Runbook: docs/oracle-migration.md.
+#
+#   sh deploy/oracle/compose.sh <any docker compose command>
+#
+# NEVER use this file on the old shared server (100.77.244.19). It defines
+# containers named shared-postgres / shared-mongo / shared-redis on purpose, so
+# app config and scripts/backup-db.sh work unchanged; on that host those names
+# belong to other tenants' datastores. Two guards: this file does not load
+# without the variable deploy/oracle/compose.sh sets (x-standalone-vm-only
+# below), and that wrapper refuses to run where the network `shared-infra-net`
+# exists.
+#
+# Differences from docker-compose.yml + docker-compose.prod.yml:
+#   - the three datastores live in this project, on a network this file creates
+#   - no host ports except nginx on 127.0.0.1 (cloudflared on the host)
+#   - mem_limit on every service: 8448 MiB for the 13 that always run, 8576 MiB
+#     (8.99 GB) while a deploy's one-off migration container runs next to them.
+#     Both are under 9 GB in decimal and in binary units, leaving over 3 GB of
+#     the 12 GB for the OS, page cache and cloudflared
+#     (ci/tests/test_oracle_compose.py checks both sums)
+#   - no mongo-express, Jenkins or k6; no ops-scrape port bindings
+#
+# Needs Docker Compose >= 2.24 (!reset / !override).
+name: marketplace
+
+# Compose interpolates this on every command, so a bare
+# `docker compose -f … -f docker-compose.oracle.yml …` stops before it does anything.
+x-standalone-vm-only: ${BLUKIOS_STANDALONE_VM:?docker-compose.oracle.yml is for the dedicated Oracle VM only. Run it through "sh deploy/oracle/compose.sh"; never on the shared server}
+
+# Same as docker-compose.prod.yml: daily JSON log files, 14 days, level info.
+x-prod-log-env: &prod-log-env
+  LOG_STACK: ${LOG_STACK:-daily}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  LOG_FORMAT: ${LOG_FORMAT:-json}
+
+services:
+  # ───────── Datastores (definitions follow docker-compose.local.yml) ─────────
+  shared-postgres:
+    image: postgres:17-alpine
+    container_name: shared-postgres
+    restart: unless-stopped
+    environment:
+      # The application role owns this instance (superuser), as in local dev:
+      # the cube/earthdistance extensions need one, and nobody else is here.
+      POSTGRES_USER: ${DB_USERNAME:?DB_USERNAME wajib diisi di .env}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD wajib diisi di .env}
+      POSTGRES_DB: ${DB_DATABASE:-blukios}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init-extensions.sql:/docker-entrypoint-initdb.d/10-extensions.sql:ro
+    networks:
+      - shared-infra
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME} -d ${DB_DATABASE:-blukios} || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 768m
+
+  shared-mongo:
+    image: mongo:8
+    container_name: shared-mongo
+    restart: unless-stopped
+    # Default cache is half of (RAM - 1 GB); keep it well inside mem_limit.
+    command: ["mongod", "--wiredTigerCacheSizeGB", "0.25"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${DB_MONGO_USERNAME:?DB_MONGO_USERNAME wajib diisi di .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${DB_MONGO_PASSWORD:?DB_MONGO_PASSWORD wajib diisi di .env}
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - shared-infra
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 768m
+
+  shared-redis:
+    image: redis:7-alpine
+    container_name: shared-redis
+    restart: unless-stopped
+    # Password on the user `default` (REDIS_USERNAME=default in .env). Redis
+    # reads it from a file written at start, readable by the redis user only,
+    # so it is on no command line. `exec` hands PID 1 to the image's entrypoint,
+    # which drops to the redis user. Queue keys have no TTL, so volatile-lru
+    # only ever evicts cache entries.
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        chown redis /tmp/redis.conf
+        exec docker-entrypoint.sh redis-server /tmp/redis.conf --maxmemory 200mb --maxmemory-policy volatile-lru
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD wajib diisi di .env}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    networks:
+      - shared-infra
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 256m
+
+  # ───────── Application (overrides only; see docker-compose.yml) ─────────
+  api:
+    environment:
+      <<: *prod-log-env
+      # What /api/health reports as "version": the commit this container was
+      # created for. deploy/oracle/compose.sh fills it from the deploy state,
+      # which only root can write; the application cannot change it.
+      APP_VERSION: ${APP_VERSION:-}
+    mem_limit: 1280m
+
+  # One-off, started only by scripts/deploy-pull.sh: the migrations, run from
+  # the image about to be deployed (its own code and vendor/, no bind mount)
+  # before anything the running containers serve is changed.
+  migrate:
+    extends:
+      file: docker-compose.yml
+      service: api
+    profiles: ["deploy"]
+    image: ${MIGRATE_IMAGE:-marketplace-api}
+    container_name: blue-migrate
+    restart: "no"
+    user: www-data
+    entrypoint: ["php", "artisan", "migrate", "--force", "--no-interaction"]
+    volumes: !override []
+    # A full migration from an empty database peaked at 43 MiB, and at
+    # 122 MiB on the image's very first start (page cache, which the kernel
+    # gives back); no OOM kill at this limit (rehearsal, 2026-12-04).
+    mem_limit: 128m
+
+  # queue, scheduler and reverb reuse the api image that deploy-pull.sh pulls
+  # (one tag instead of four) and run as www-data, as in docker-compose.prod.yml.
+  queue:
+    image: marketplace-api
+    user: www-data
+    environment:
+      <<: *prod-log-env
+      # As api and scheduler have it in docker-compose.yml. Without it the
+      # worker takes the store from api-blue/.env, and a heartbeat written to
+      # another store than ops:check reads looks like a dead queue.
+      CACHE_STORE: redis
+    mem_limit: 512m
+
+  scheduler:
+    image: marketplace-api
+    user: www-data
+    environment:
+      <<: *prod-log-env
+    mem_limit: 256m
+
+  reverb:
+    image: marketplace-api
+    user: www-data
+    environment:
+      <<: *prod-log-env
+    mem_limit: 256m
+
+  nginx:
+    mem_limit: 64m
+
+  # These two only copy the built files into a volume and then sleep.
+  frontend:
+    mem_limit: 32m
+
+  frontend-seller:
+    mem_limit: 32m
+
+  ollama:
+    environment:
+      # Two cores: a second parallel request only multiplies the context memory.
+      OLLAMA_NUM_PARALLEL: "1"
+    # qwen3:1.7b loaded measured 2.09 to 2.31 GiB (rehearsals, 2026-12-03/04).
+    mem_limit: 3072m
+
+  chat-service:
+    ports: !reset []
+    # Observed 81 MiB idle, up to 240 MiB after answering (rehearsals).
+    mem_limit: 640m
+
+  recommendation-service:
+    ports: !reset []
+    mem_limit: 512m
+
+  mongo-express: !reset null
+  k6: !reset null
+  jenkins: !reset null
+
+volumes:
+  postgres_data:
+  mongo_data:
+  redis_data:
+  jenkins_home: !reset null
+
+networks:
+  # Same key as docker-compose.yml so the app services need no change, but a
+  # network this project creates instead of the old host's external one.
+  shared-infra: !override
+    name: blukios-infra-net

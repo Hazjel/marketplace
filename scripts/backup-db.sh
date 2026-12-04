@@ -1,9 +1,21 @@
 #!/bin/sh
 # Weekly dump of Blukios' own databases: Postgres `blukios` in shared-postgres and
-# Mongo `blukios_mongo` in shared-mongo (other teams' databases are not touched).
+# Mongo `blukios_mongo` in shared-mongo (other teams' databases are not touched),
+# plus the uploaded files (api-blue/storage/app/public), which are in neither.
 # Runs on the server from host cron, in the production checkout; see README "Backups".
 # Only ONE backup is kept, in $BACKUP_DIR/latest: each verified run replaces the
 # previous one. A run that fails leaves the previous backup untouched.
+# latest/SHA256SUMS lists every file, for whoever copies the backup away; the
+# staged files are checked against it once more right before they are published.
+#
+#   --with-facts   also write facts.txt (deploy/oracle/snapshot-facts.sh: row,
+#                  document and upload facts of the same moment) into the
+#                  backup and into SHA256SUMS. The cutover uses it, so the
+#                  facts a restore is compared with belong to this backup.
+#
+# Exit status: 0 backup in place and recorded; 3 backup in place, but the
+# application could not be told (ops:backup-done); anything else: no new
+# backup, the previous one is still there.
 #
 #   20 2 * * 0 cd ~/testingDeploy/marketplace && sh scripts/backup-db.sh >> ~/backups/blukios/backup.log 2>&1
 #
@@ -14,10 +26,16 @@
 # The owner's laptop pulls latest/ weekly (scripts/pull-backup.ps1), so a lost
 # server disk does not take the only copy with it.
 set -eu
-umask 077   # dumps hold buyers' names, addresses and phone numbers
+umask 077   # dumps hold buyers' names, addresses and phone numbers; uploads, their photos
 
 cd "$(dirname "$0")/.."
 BACKUP_DIR="${BACKUP_DIR:-$HOME/backups/blukios}"
+files="postgres.dump mongo.archive.gz storage.tar.gz created_at"
+case "${1:-}" in
+    --with-facts) files="$files facts.txt" ;;
+    "") ;;
+    *) echo "usage: $0 [--with-facts]" >&2; exit 2 ;;
+esac
 
 # Read one key from .env without sourcing it (values are not shell-quoted).
 env_val() { sed -n "s/^$1=//p" .env | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"; }
@@ -29,6 +47,19 @@ MONGO_CONTAINER="$(env_val DB_MONGO_HOST)";    MONGO_CONTAINER="${MONGO_CONTAINE
 MONGO_DB="$(env_val DB_MONGO_DATABASE)";       MONGO_DB="${MONGO_DB:-blukios_mongo}"
 MONGO_USER="$(env_val DB_MONGO_USERNAME)"
 MONGO_AUTH_DB="$(env_val DB_MONGO_AUTHENTICATION_DATABASE)"; MONGO_AUTH_DB="${MONGO_AUTH_DB:-admin}"
+
+mkdir -p "$BACKUP_DIR"
+# One run at a time: cron and a backup started by hand share .partial.
+exec 9> "$BACKUP_DIR/.lock"
+if ! flock -n 9; then
+    echo "backup lain sedang berjalan; tunggu sampai selesai" >&2
+    exit 1
+fi
+# A run that was killed between the two renames at the end left the good
+# backup in .previous: put it back before anything else.
+if [ ! -d "$BACKUP_DIR/latest" ] && [ -d "$BACKUP_DIR/.previous" ]; then
+    mv "$BACKUP_DIR/.previous" "$BACKUP_DIR/latest"
+fi
 
 work="$BACKUP_DIR/.partial"
 rm -rf "$work"   # leftover of a run that was killed
@@ -68,15 +99,41 @@ printf "password: '%s'\n" "$(env_val DB_MONGO_PASSWORD | sed "s/'/''/g")" |
         --db="$MONGO_DB" --archive --gzip > "$work/mongo.archive.gz"
 gzip -t "$work/mongo.archive.gz"
 
-date -Is > "$work/created_at"
+# Uploaded files (product photos, store logos): the public disk nginx serves as
+# /storage. tar fails, and with it the run, if a file changes while it is read.
+tar -czf "$work/storage.tar.gz" -C api-blue/storage/app public
+tar -tzf "$work/storage.tar.gz" > /dev/null
 
-# Verified: only now replace the old backup.
+case "$files" in
+    *facts.txt) sh deploy/oracle/snapshot-facts.sh > "$work/facts.txt" ;;
+esac
+
+date -Is > "$work/created_at"
+# shellcheck disable=SC2086  # $files is a fixed list of names
+( cd "$work" && sha256sum $files > SHA256SUMS )
+# What is about to be published must still be what was hashed.
+( cd "$work" && sha256sum -c --quiet SHA256SUMS )
+
+# Verified: only now replace the old backup. If the new one cannot be moved
+# into place, the old one goes straight back.
 rm -rf "$BACKUP_DIR/.previous"
-[ -d "$BACKUP_DIR/latest" ] && mv "$BACKUP_DIR/latest" "$BACKUP_DIR/.previous"
-mv "$work" "$BACKUP_DIR/latest"
+if [ -d "$BACKUP_DIR/latest" ]; then
+    mv "$BACKUP_DIR/latest" "$BACKUP_DIR/.previous"
+fi
+if ! mv "$work" "$BACKUP_DIR/latest"; then
+    if [ -d "$BACKUP_DIR/.previous" ]; then
+        mv "$BACKUP_DIR/.previous" "$BACKUP_DIR/latest"
+    fi
+    echo "backup GAGAL dipasang; backup sebelumnya tetap di latest/" >&2
+    exit 1
+fi
 trap - EXIT
 rm -rf "$BACKUP_DIR/.previous"
-
-# Only a verified dump counts; ops:check emails when this goes stale (config/ops.php).
-docker exec -u www-data blue-api php artisan ops:backup-done
 echo "$(date -Is) backup selesai: $(du -sh "$BACKUP_DIR/latest" | cut -f1)"
+
+# The backup is in place whatever happens below. Only a verified dump counts;
+# ops:check emails when this goes stale (config/ops.php).
+if ! docker exec -u www-data blue-api php artisan ops:backup-done; then
+    echo "backup SUDAH terpasang, tetapi ops:backup-done gagal: ops:check akan menganggapnya basi" >&2
+    exit 3
+fi
