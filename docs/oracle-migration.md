@@ -849,19 +849,38 @@ not list keys at all, see `docs/c2-1b-shared-redis-cutover.md`.)
      before and after a restore; then the same checkout request, with the
      same key, was answered from the carried result:
      `X-Idempotency-Replayed: true`. Without the import it was processed
-     again).
+     again. Two keys of other services in the same database were not
+     exported).
 
      ```bash
      # source: one RESTORE command per result, with its remaining life in ms.
      # -n 1: the cache store is Redis database 1 (REDIS_CACHE_DB), not 0.
-     docker exec shared-redis sh -c 'redis-cli -n 1 --scan --pattern "*idempotency:*" | while read -r key; do
+     # blukios:* is REDIS_PREFIX: only Blukios' keys. On the shared instance
+     # other services keep theirs in the same database.
+     docker exec ${auth:-} shared-redis sh -c 'r="redis-cli ${REDIS_USER:+--user $REDIS_USER} -n 1"
+       $r --scan --pattern "blukios:*idempotency:*" | while read -r key; do
          case "$key" in *[!A-Za-z0-9:._-]*) echo "UNEXPECTED KEY NAME, stop" >&2; exit 1 ;; esac
-         ttl=$(redis-cli -n 1 pttl "$key"); [ "$ttl" -gt 0 ] || continue
-         printf "RESTORE %s %s %s REPLACE\n" "$key" "$ttl" "$(redis-cli -n 1 --no-raw dump "$key")"
+         ttl=$($r pttl "$key"); [ "$ttl" -gt 0 ] || continue
+         printf "RESTORE %s %s %s REPLACE\n" "$key" "$ttl" "$($r --no-raw dump "$key")"
        done' > ~/idempotency.redis
      grep -c '^RESTORE ' ~/idempotency.redis      # the number of results; compare with what freeze.sh counted
+     grep -vc '^RESTORE blukios:' ~/idempotency.redis    # 0: nothing but Blukios keys
      # copy the file to the VM like the backup, then, on the VM:
      docker exec -i shared-redis redis-cli -n 1 < ~/idempotency.redis | sort | uniq -c    # only "OK" lines
+     ```
+
+     On the VM the container knows its own password and the export runs as
+     it stands. On the current server it runs as the admin's Redis user: run
+     the line below first, in the same shell. The password is typed and
+     travels in the environment, never in an argument (an argument shows in
+     `ps` and in the shell history).
+
+     **Phase A, run in rehearsal** (with a second Redis user created for it;
+     the password came from a file there instead of the keyboard).
+
+     ```bash
+     read -rs REDISCLI_AUTH && export REDISCLI_AUTH && auth="-e REDISCLI_AUTH -e REDIS_USER=<admin user>"
+     # ... the export above ...; then:  unset REDISCLI_AUTH auth
      ```
 
      The file holds customers' order answers: mode 600, and delete it on

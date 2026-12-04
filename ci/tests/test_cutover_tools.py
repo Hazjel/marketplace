@@ -1,8 +1,10 @@
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -351,6 +353,70 @@ class FreezeTests(Checkout):
         self.index("stop blue-queue")     # frozen all the same
         for secret in SECRETS:
             self.assertNotIn(secret, "\n".join(self.calls) + self.output)
+
+
+# docker and redis-cli for the runbook's export of idempotency results.
+# docker: `exec [-e NAME[=value]]... shared-redis sh -c SCRIPT` runs SCRIPT
+# here. redis-cli: database 1 is the lines of $STUB/keys, and --pattern is
+# matched as the glob it is.
+REDIS_STUB = r"""#!/bin/sh
+me=$(basename "$0")
+echo "$me $*" >> "$STUB/calls"
+if [ "$me" = docker ]; then
+    shift
+    while [ "$1" = -e ]; do case "$2" in *=*) export "$2" ;; esac; shift 2; done
+    shift
+    exec "$@"
+fi
+for last; do :; done
+case " $* " in
+    *" --scan --pattern "*) while read -r key; do case "$key" in $last) echo "$key" ;; esac; done < "$STUB/keys" ;;
+    *" pttl "*) echo 86000000 ;;
+    *" --no-raw dump "*) printf '"\\x00\\x05first\\x0c\\x00"\n' ;;
+esac
+"""
+
+
+def idempotency_export():
+    """The export command of the runbook's "Idempotency results in Redis" section, as it is written there."""
+    runbook = (REPO_ROOT / "docs" / "oracle-migration.md").read_text(encoding="utf-8")
+    block = re.search(r"^ *docker exec [^\n]*shared-redis sh -c '[^\n]*\n(?:[^\n]*\n)*? *done' > ~/idempotency\.redis\n", runbook, flags=re.M)
+    return textwrap.dedent(block.group(0))
+
+
+@unittest.skipUnless(os.name == "posix", "a shell command for the servers; run in the CI image")
+class IdempotencyCarryOverTests(unittest.TestCase):
+    OURS = "blukios:blukios-cache-idempotency:17:6f1c-retry"
+    # The shared instance keeps other services' keys in the same database.
+    OTHERS = ("asynq:idempotency:tenant-b:9", "othershop:othershop-cache-idempotency:17:6f1c-retry")
+
+    def export(self, **extra_env):
+        tmp = tempfile.TemporaryDirectory(prefix="idempotency-")
+        self.addCleanup(tmp.cleanup)
+        stub, home = Path(tmp.name) / "stub", Path(tmp.name) / "home"
+        stub.mkdir()
+        home.mkdir()
+        for name in ("docker", "redis-cli"):
+            (stub / name).write_text(REDIS_STUB, encoding="utf-8", newline="\n")
+            (stub / name).chmod(0o755)
+        keys = [self.OURS, *self.OTHERS, "blukios:blukios-cache-queue:heartbeat"]
+        (stub / "keys").write_text("".join(f"{key}\n" for key in keys), encoding="utf-8", newline="\n")
+        env = dict(os.environ, STUB=str(stub), HOME=str(home), PATH=f"{stub}{os.pathsep}{os.environ['PATH']}") | extra_env
+        result = subprocess.run(["sh", "-c", idempotency_export()], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.calls = (stub / "calls").read_text(encoding="utf-8")
+        return (home / "idempotency.redis").read_text(encoding="utf-8").splitlines()
+
+    def test_export_takes_blukios_results_and_no_other_services_keys(self):
+        self.assertEqual(self.export(), [f'RESTORE {self.OURS} 86000000 "\\x00\\x05first\\x0c\\x00" REPLACE'])
+        for other in self.OTHERS:
+            self.assertNotIn(other, self.calls)     # not even read
+
+    def test_admins_password_reaches_redis_through_the_environment_only(self):
+        lines = self.export(auth="-e REDISCLI_AUTH -e REDIS_USER=redis-admin", REDISCLI_AUTH="admin-secret-pw")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("redis-cli --user redis-admin -n 1 --scan", self.calls)
+        self.assertNotIn("admin-secret-pw", self.calls)
 
 
 if __name__ == "__main__":
