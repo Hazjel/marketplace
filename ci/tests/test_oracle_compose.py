@@ -40,11 +40,10 @@ class OracleOverlayTextTests(unittest.TestCase):
         self.assertEqual(len(found), 1, f"{service}: exactly one mem_limit")
         return int(found[0]) * 1024 * 1024
 
-    def test_every_long_running_service_has_a_limit_and_they_fit_the_vm(self):
+    def test_every_service_has_a_limit_and_they_fit_the_vm_also_during_a_deploy(self):
         self.assertLessEqual(SERVICES, set(self.blocks))
-        self.assertLessEqual(sum(self.limit(service) for service in SERVICES), MEMORY_BUDGET)
-        # The one-off migration runs next to the stack for seconds: small, and limited too.
-        self.assertLessEqual(self.limit("migrate"), 256 * 1024 * 1024)
+        # A deploy runs the one-off migration container next to the whole stack.
+        self.assertLessEqual(sum(self.limit(service) for service in SERVICES | {"migrate"}), MEMORY_BUDGET)
         self.assertIn('profiles: ["deploy"]', self.blocks["migrate"])
 
     def test_no_external_network_and_no_host_ports_for_datastores(self):
@@ -98,6 +97,17 @@ class OracleMergedConfigTests(unittest.TestCase):
         services = self.config["services"]
         self.assertEqual(set(services), SERVICES)
         self.assertLessEqual(sum(int(service["mem_limit"]) for service in services.values()), MEMORY_BUDGET)
+
+    def test_deploy_profile_adds_only_the_migrator_and_still_fits_the_budget(self):
+        result = self.render({"BLUKIOS_STANDALONE_VM": "1"}, "--profile", "deploy")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        services = json.loads(result.stdout)["services"]
+        self.assertEqual(set(services), SERVICES | {"migrate"})
+        self.assertLessEqual(sum(int(service["mem_limit"]) for service in services.values()), MEMORY_BUDGET)
+
+    def test_queue_worker_uses_the_same_cache_store_as_api_and_scheduler(self):
+        stores = {name: self.config["services"][name]["environment"].get("CACHE_STORE") for name in ("api", "scheduler", "queue")}
+        self.assertEqual(stores, {"api": "redis", "scheduler": "redis", "queue": "redis"})
 
     def test_only_nginx_publishes_a_port_and_only_on_loopback(self):
         published = {name: service["ports"] for name, service in self.config["services"].items() if service.get("ports")}

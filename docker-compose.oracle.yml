@@ -14,9 +14,11 @@
 # Differences from docker-compose.yml + docker-compose.prod.yml:
 #   - the three datastores live in this project, on a network this file creates
 #   - no host ports except nginx on 127.0.0.1 (cloudflared on the host)
-#   - mem_limit on every service: 8576 MiB in total (under 9 GB in decimal and
-#     in binary units), leaving over 3 GB of the 12 GB for the OS, page cache
-#     and cloudflared (ci/tests/test_oracle_compose.py checks the sum)
+#   - mem_limit on every service: 8448 MiB for the 13 that always run, 8576 MiB
+#     (8.99 GB) while a deploy's one-off migration container runs next to them.
+#     Both are under 9 GB in decimal and in binary units, leaving over 3 GB of
+#     the 12 GB for the OS, page cache and cloudflared
+#     (ci/tests/test_oracle_compose.py checks both sums)
 #   - no mongo-express, Jenkins or k6; no ops-scrape port bindings
 #
 # Needs Docker Compose >= 2.24 (!reset / !override).
@@ -131,7 +133,10 @@ services:
     user: www-data
     entrypoint: ["php", "artisan", "migrate", "--force", "--no-interaction"]
     volumes: !override []
-    mem_limit: 256m
+    # A full migration from an empty database peaked at 43 MiB, and at
+    # 122 MiB on the image's very first start (page cache, which the kernel
+    # gives back); no OOM kill at this limit (rehearsal, 2026-12-04).
+    mem_limit: 128m
 
   # queue, scheduler and reverb reuse the api image that deploy-pull.sh pulls
   # (one tag instead of four) and run as www-data, as in docker-compose.prod.yml.
@@ -140,6 +145,10 @@ services:
     user: www-data
     environment:
       <<: *prod-log-env
+      # As api and scheduler have it in docker-compose.yml. Without it the
+      # worker takes the store from api-blue/.env, and a heartbeat written to
+      # another store than ops:check reads looks like a dead queue.
+      CACHE_STORE: redis
     mem_limit: 512m
 
   scheduler:
@@ -170,12 +179,13 @@ services:
     environment:
       # Two cores: a second parallel request only multiplies the context memory.
       OLLAMA_NUM_PARALLEL: "1"
-    # qwen3:1.7b loaded measured 2.09 GiB (rehearsal, 2026-12-03).
+    # qwen3:1.7b loaded measured 2.09 to 2.31 GiB (rehearsals, 2026-12-03/04).
     mem_limit: 3072m
 
   chat-service:
     ports: !reset []
-    mem_limit: 768m
+    # Observed 81 MiB idle, up to 240 MiB after answering (rehearsals).
+    mem_limit: 640m
 
   recommendation-service:
     ports: !reset []
