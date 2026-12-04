@@ -17,13 +17,20 @@ SECRETS = ("pg-secret-pw", "mongo-secret-pw")
 # the containers scripts/backup-db.sh talks to; tar is the real one unless the
 # test asks for a failure ($STUB/tar_mode: "fail", or "corrupt" = bad archive,
 # exit 0); mv is the real one unless $STUB/publish_fails exists, which fails the
-# rename of .partial to latest.
+# rename of .partial to latest; sha256sum is the real one, and with
+# $STUB/corrupt_after_hash it damages the uploads archive right after hashing it.
 STUB = r"""#!/bin/sh
 me=$(basename "$0")
 echo "$me $*" >> "$STUB/calls"
 if [ "$me" = mv ]; then
     case "$1 $2" in */.partial\ */latest) [ ! -e "$STUB/publish_fails" ] || exit 1 ;; esac
     PATH=${PATH#*:} exec mv "$@"
+fi
+if [ "$me" = sha256sum ]; then
+    PATH=${PATH#*:} sha256sum "$@"
+    rc=$?
+    case "$1" in -c) ;; *) [ ! -e "$STUB/corrupt_after_hash" ] || printf x >> storage.tar.gz ;; esac
+    exit "$rc"
 fi
 if [ "$me" = tar ]; then
     mode=$(cat "$STUB/tar_mode" 2> /dev/null || true)
@@ -37,10 +44,11 @@ case "$*" in
     *" pg_dump "*) echo "PGDUMP of $(cat "$STUB/pg_marker")" ;;
     "inspect "*) echo postgres:17-alpine ;;
     *" pg_restore "*) cat > "$STUB/restored" ;;
-    *" psql "*) echo 5 ;;
+    *" psql "*) cat "$STUB/restored_users" 2> /dev/null || echo 5 ;;
     *" mongodump "*)
         cat > "$STUB/mongo_stdin"
         [ ! -e "$STUB/mongo_fails" ] || exit 1
+        [ ! -e "$STUB/mongo_garbage" ] || { echo "not a gzip stream"; exit 0; }
         echo "MONGODUMP" | gzip ;;
     *" ops:backup-done") [ ! -e "$STUB/notify_fails" ] || exit 1 ;;
 esac
@@ -68,7 +76,7 @@ class BackupDbTests(unittest.TestCase):
             f"DB_MONGO_USERNAME=blukios_mongo\nDB_MONGO_PASSWORD={SECRETS[1]}\n",
             encoding="utf-8", newline="\n",
         )
-        for name in ("docker", "tar", "mv"):
+        for name in ("docker", "tar", "mv", "sha256sum"):
             path = self.stub / name
             path.write_text(STUB, encoding="utf-8", newline="\n")
             path.chmod(0o755)
@@ -133,7 +141,14 @@ class BackupDbTests(unittest.TestCase):
         self.assertNotEqual(self.digests()["postgres.dump"], before["postgres.dump"])
 
     def test_failed_dump_leaves_the_previous_backup_byte_identical(self):
-        self.assertFailedRunsKeepThePreviousBackup({"mongodump fails": ("mongo_fails", "")})
+        self.assertFailedRunsKeepThePreviousBackup({
+            "mongodump fails": ("mongo_fails", ""),
+            "mongodump exits 0 with output that is not gzip": ("mongo_garbage", ""),
+            "the restore drill brings back no users": ("restored_users", "0"),
+        })
+
+    def test_file_changed_after_it_was_hashed_is_not_published(self):
+        self.assertFailedRunsKeepThePreviousBackup({"uploads archive damaged after SHA256SUMS was written": ("corrupt_after_hash", "")})
 
     def test_failed_upload_archive_leaves_the_previous_backup_byte_identical(self):
         self.assertFailedRunsKeepThePreviousBackup(

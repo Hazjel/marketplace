@@ -5,7 +5,13 @@
 # Runs on the server from host cron, in the production checkout; see README "Backups".
 # Only ONE backup is kept, in $BACKUP_DIR/latest: each verified run replaces the
 # previous one. A run that fails leaves the previous backup untouched.
-# latest/SHA256SUMS lists every file, for whoever copies the backup away.
+# latest/SHA256SUMS lists every file, for whoever copies the backup away; the
+# staged files are checked against it once more right before they are published.
+#
+#   --with-facts   also write facts.txt (deploy/oracle/snapshot-facts.sh: row,
+#                  document and upload facts of the same moment) into the
+#                  backup and into SHA256SUMS. The cutover uses it, so the
+#                  facts a restore is compared with belong to this backup.
 #
 # Exit status: 0 backup in place and recorded; 3 backup in place, but the
 # application could not be told (ops:backup-done); anything else: no new
@@ -24,6 +30,12 @@ umask 077   # dumps hold buyers' names, addresses and phone numbers; uploads, th
 
 cd "$(dirname "$0")/.."
 BACKUP_DIR="${BACKUP_DIR:-$HOME/backups/blukios}"
+files="postgres.dump mongo.archive.gz storage.tar.gz created_at"
+case "${1:-}" in
+    --with-facts) files="$files facts.txt" ;;
+    "") ;;
+    *) echo "usage: $0 [--with-facts]" >&2; exit 2 ;;
+esac
 
 # Read one key from .env without sourcing it (values are not shell-quoted).
 env_val() { sed -n "s/^$1=//p" .env | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"; }
@@ -92,8 +104,15 @@ gzip -t "$work/mongo.archive.gz"
 tar -czf "$work/storage.tar.gz" -C api-blue/storage/app public
 tar -tzf "$work/storage.tar.gz" > /dev/null
 
+case "$files" in
+    *facts.txt) sh deploy/oracle/snapshot-facts.sh > "$work/facts.txt" ;;
+esac
+
 date -Is > "$work/created_at"
-( cd "$work" && sha256sum postgres.dump mongo.archive.gz storage.tar.gz created_at > SHA256SUMS )
+# shellcheck disable=SC2086  # $files is a fixed list of names
+( cd "$work" && sha256sum $files > SHA256SUMS )
+# What is about to be published must still be what was hashed.
+( cd "$work" && sha256sum -c --quiet SHA256SUMS )
 
 # Verified: only now replace the old backup. If the new one cannot be moved
 # into place, the old one goes straight back.
