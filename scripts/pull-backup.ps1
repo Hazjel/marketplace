@@ -1,7 +1,9 @@
 # Copies the server's single verified backup (~/backups/blukios/latest) to this
 # laptop, replacing the previous copy. Run weekly by Windows Task Scheduler; see
 # README "Backups". The copy on the laptop is replaced only by a complete one:
-# every file the server lists in SHA256SUMS must arrive and match. Anything
+# every file the server lists in SHA256SUMS must arrive and match. A backup
+# without SHA256SUMS is taken only if it is the old format (no uploads) and
+# the copy here holds nothing more than that. One pull at a time. Anything
 # else exits 1, keeps the copy that is here and says why in the log.
 #
 # -Remote is the SSH user@host of the server that holds the backup. The default
@@ -19,6 +21,16 @@ $log = Join-Path $env:USERPROFILE 'backups\blukios-pull.log'
 function Stop-Pull([string]$why) {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     "$(Get-Date -Format s) NOT replaced, the copy here is kept ($Remote): $why" | Add-Content $log
+    exit 1
+}
+
+# One pull at a time: the scheduled task and a pull started by hand share
+# .partial and .previous. The lock is an open file; Windows releases it when
+# this process ends, however it ends.
+New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+try { $lock = [System.IO.File]::Open("$dest.lock", 'OpenOrCreate', 'ReadWrite', 'None') }
+catch {
+    "$(Get-Date -Format s) NOT started ($Remote): another pull is running" | Add-Content $log
     exit 1
 }
 
@@ -44,17 +56,25 @@ if (Test-Path $sums) {
         $listed[$name] = $hash
     }
     foreach ($name in @('postgres.dump', 'mongo.archive.gz', 'storage.tar.gz', 'created_at')) {
-        $file = Join-Path $tmp $name
         if (-not $listed.ContainsKey($name)) { Stop-Pull "SHA256SUMS does not list $name" }
+    }
+    # Everything the server lists, not only those four (facts.txt, for one).
+    foreach ($name in $listed.Keys) {
+        $file = Join-Path $tmp $name
         if (-not (Test-Path $file)) { Stop-Pull "$name is missing" }
         if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $listed[$name]) { Stop-Pull "$name does not match SHA256SUMS" }
     }
     $kind = 'verified against SHA256SUMS, with uploads'
 }
-elseif (Test-Path (Join-Path $dest 'SHA256SUMS')) {
-    # Backups made before the server wrote SHA256SUMS have no uploads and cannot
-    # be checked. One of those never replaces a verified copy.
-    Stop-Pull 'old-format backup (no SHA256SUMS) while the copy here is a verified one'
+elseif (Test-Path (Join-Path $tmp 'storage.tar.gz')) {
+    # No server script that is deployed writes uploads without SHA256SUMS, and
+    # without it the archive cannot be told from a damaged one.
+    Stop-Pull 'uploads archive without SHA256SUMS: it cannot be checked'
+}
+elseif ((Test-Path (Join-Path $dest 'SHA256SUMS')) -or (Test-Path (Join-Path $dest 'storage.tar.gz'))) {
+    # The old format (two dumps and a timestamp) never replaces a copy that
+    # holds more than it does: verified files, or uploads.
+    Stop-Pull 'old-format backup (no uploads, no SHA256SUMS) while the copy here holds uploads or is verified'
 }
 else {
     $kind = 'OLD FORMAT: not verified, WITHOUT uploads'
