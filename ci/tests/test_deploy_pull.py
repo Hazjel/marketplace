@@ -11,6 +11,8 @@ OLD = "a" * 40
 NEW = "b" * 40
 IMAGES = ["api", "chat-service", "recommendation-service", "frontend", "frontend-seller"]
 MIGRATE = "docker compose --profile deploy run --rm --no-deps -T migrate"
+ROLES = "docker compose --profile deploy run --rm --no-deps -T --entrypoint php migrate -r "
+SEED = "docker compose --profile deploy run --rm --no-deps -T --entrypoint php migrate artisan db:seed --class=Database"
 
 # One executable stands in for git, docker, curl, sleep and date (by the name it
 # is called as). Every call is appended to $STUB/calls; answers come from files
@@ -46,6 +48,8 @@ case "$me $*" in
         echo "env COMPOSE_FILE=${COMPOSE_FILE:-} BLUKIOS_STANDALONE_VM=${BLUKIOS_STANDALONE_VM:-} MIGRATE_IMAGE=${MIGRATE_IMAGE:-} APP_VERSION=${APP_VERSION:-}" >> "$STUB/calls"
         case "$*" in
             *" run "*" migrate") exit "$(val migrate_rc 0)" ;;
+            *" migrate -r "*) exit "$(val has_roles_rc 0)" ;;      # 0: the roles table has rows, 3: it is empty
+            *" migrate artisan db:seed "*) exit "$(val seed_rc 0)" ;;
             "compose up -d --no-build api "*) exit "$(val up_rc 0)" ;;
         esac ;;
     "docker volume ls "*) val vendor_volume marketplace_api_vendor ;;
@@ -154,6 +158,9 @@ class DeployPullTests(unittest.TestCase):
         self.assertTrue(self.calls[self.index("docker compose up -d --no-build api") + 1].endswith(f"APP_VERSION={NEW}"))
         # No migration inside a running container, no look at what is running first.
         self.assertNoCall("docker compose exec", "docker compose ps", "docker volume rm", "docker compose rm")
+        # The database has roles (the stub's default): asked once, nothing seeded.
+        self.assertInOrder(MIGRATE, ROLES, "docker tag")
+        self.assertNoCall(SEED)
         self.assertFalse([c for c in self.calls if "shared-postgres" in c or "shared-mongo" in c or "shared-redis" in c])
 
     def test_root_writes_nothing_where_the_application_can_write(self):
@@ -213,6 +220,23 @@ class DeployPullTests(unittest.TestCase):
         self.assertEqual(self.state_file("deployed-commit"), OLD)   # what /api/health keeps reporting
         self.assertEqual(self.state_file("deployed-ok"), OLD)
 
+    def test_database_without_roles_gets_roles_and_permissions_before_anything_changes(self):
+        self.answer(has_roles_rc=3)
+        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertInOrder(MIGRATE, ROLES, SEED, "docker tag", f"git reset --quiet --hard {NEW}")
+        seed = self.calls[self.index(SEED)]
+        self.assertTrue(seed.endswith(r"Seeders\ProductionSeeder --force --no-interaction"), seed)
+        self.assertTrue(self.calls[self.index(SEED) + 1].endswith(f"MIGRATE_IMAGE=ghcr.io/hazjel/marketplace-api:{NEW} APP_VERSION={OLD}"))
+
+    def test_unreadable_roles_or_failed_seed_stops_before_anything_changes(self):
+        for name, files in {"the roles table cannot be read": {"has_roles_rc": 1}, "seeding fails": {"has_roles_rc": 3, "seed_rc": 1}}.items():
+            with self.subTest(name):
+                self.answer(**{"seed_rc": 0, **files})
+                self.assertNotEqual(self.deploy(), 0)
+                self.assertNoCall("git reset", "docker tag", "docker compose up")
+                self.assertEqual(self.state_file("deployed-commit"), OLD)
+                self.assertEqual(self.state_file("deployed-ok"), OLD)
+
     def test_second_run_exits_on_the_lock(self):
         # One process (sh execs sleep) that holds the lock until it is killed.
         holder = subprocess.Popen(
@@ -222,10 +246,13 @@ class DeployPullTests(unittest.TestCase):
         self.addCleanup(holder.communicate)
         self.addCleanup(holder.kill)
         self.assertEqual(holder.stdout.readline().strip(), "held")
-        self.assertEqual(self.deploy(), 0, self.output)
+        self.assertEqual(self.deploy(), 0, self.output)      # the timer: nothing to report, it runs again
         self.assertIn("another deploy is running", self.output)
         self.assertEqual(self.calls, [])
         self.assertEqual(self.state_file("deployed-ok"), OLD)
+        self.assertEqual(self.deploy("--force"), 1, self.output)   # typed by hand: told that nothing was done
+        self.assertIn("another deploy is running", self.output)
+        self.assertEqual(self.calls, [])
 
     def test_git_background_maintenance_does_not_keep_the_lock(self):
         # `git fetch` leaves a detached child behind; it must not inherit the lock.

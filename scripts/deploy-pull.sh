@@ -34,6 +34,14 @@ images="api chat-service recommendation-service frontend frontend-seller"
 log() { echo "$(date -Is) $*"; }
 # Every compose call goes through the wrapper that refuses on the shared host.
 compose() { sh deploy/oracle/compose.sh "$@"; }
+# One-off container from the image about to be deployed: its own code and
+# vendor/, no bind mount.
+migrator() {
+    MIGRATE_IMAGE="ghcr.io/hazjel/marketplace-api:$sha" compose --profile deploy run --rm --no-deps -T "$@"
+}
+# PHP for that container: exit 0 if the roles table has a row, 3 if it has none.
+# shellcheck disable=SC2016  # $app is PHP's, not the shell's
+has_roles='require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); exit(Illuminate\Support\Facades\DB::table("roles")->exists() ? 0 : 3);'
 
 # Writes $sha to the state file $1: a new file, then a rename.
 record() {
@@ -73,6 +81,8 @@ main() {
     exec 9> "$state/lock"
     if ! flock -n 9; then
         log "another deploy is running"
+        # The timer just tries again; whoever typed --force is told it did nothing.
+        [ -z "$force" ] || exit 1
         exit 0
     fi
 
@@ -106,11 +116,31 @@ main() {
     # Migrate with the new image: its own code and vendor/, no bind mount. The
     # same step for a cold start and for an upgrade. If it fails, the checkout,
     # the version marker and every running container are still the old ones.
-    if ! MIGRATE_IMAGE="ghcr.io/hazjel/marketplace-api:$sha" \
-        compose --profile deploy run --rm --no-deps -T migrate; then
+    if ! migrator migrate; then
         log "FAILED: migration; checkout, version marker and containers are unchanged"
         exit 1
     fi
+
+    # A database without a single role is a new one (a rehearsal on empty
+    # volumes): nobody could do anything in it. Seed roles and permissions,
+    # and only those (ProductionSeeder creates no account). A restored
+    # production database has its roles and is left alone. The API's entrypoint
+    # does not do this here: its first-time marker is a tracked file.
+    rc=0
+    migrator --entrypoint php migrate -r "$has_roles" || rc=$?
+    case "$rc" in
+        0) ;;
+        3)
+            log "the database has no roles: seeding roles and permissions (ProductionSeeder)"
+            if ! migrator --entrypoint php migrate artisan db:seed \
+                '--class=Database\Seeders\ProductionSeeder' --force --no-interaction; then
+                log "FAILED: seeding roles; checkout, version marker and containers are unchanged"
+                exit 1
+            fi ;;
+        *)
+            log "FAILED: could not read the roles table (exit $rc); checkout, version marker and containers are unchanged"
+            exit 1 ;;
+    esac
 
     # Everything the restart needs is in place before anything is stopped.
     for image in $images; do
