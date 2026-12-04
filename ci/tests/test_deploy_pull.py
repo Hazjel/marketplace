@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -335,6 +336,40 @@ class DeployPullTests(unittest.TestCase):
         self.assertNoCall("docker volume rm")
         self.index("docker compose up -d --no-build api")
         self.assertEqual(self.state_file("deployed-ok"), NEW)
+
+
+API_IMAGE = os.environ.get("BLUKIOS_API_IMAGE")
+
+
+@unittest.skipUnless(API_IMAGE and shutil.which("docker"), "needs Docker and an API image: BLUKIOS_API_IMAGE=ghcr.io/hazjel/marketplace-api:<sha>")
+class HasRolesSnippetTests(unittest.TestCase):
+    """The stub above answers the roles check itself. This runs the PHP that
+    deploy-pull.sh hands the migration container, as it is written there, in a
+    real API image, on a throwaway SQLite database inside that container."""
+
+    STEPS = r"""
+: > /tmp/roles.sqlite
+php -r "$1" > /dev/null 2>&1; echo "no table: $?"
+php artisan migrate --force --no-interaction > /tmp/log 2>&1 || { cat /tmp/log; exit 90; }
+php -r "$1"; echo "migrated, no roles: $?"
+php artisan db:seed "--class=Database\Seeders\ProductionSeeder" --force --no-interaction > /tmp/log 2>&1 || { cat /tmp/log; exit 91; }
+php -r "$1"; echo "seeded: $?"
+"""
+
+    def test_real_snippet_exits_3_without_roles_and_0_with_them(self):
+        script = (REPO_ROOT / "scripts" / "deploy-pull.sh").read_text(encoding="utf-8")
+        snippet = re.search(r"^has_roles='(.*)'$", script, flags=re.M).group(1)
+        result = subprocess.run(
+            ["docker", "run", "--rm", "--entrypoint", "sh", "-e", "DB_CONNECTION=sqlite", "-e", "DB_DATABASE=/tmp/roles.sqlite",
+             API_IMAGE, "-c", self.STEPS, "sh", snippet],
+            capture_output=True, text=True, timeout=600,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("migrated, no roles: 3", lines)   # deploy-pull.sh seeds
+        self.assertIn("seeded: 0", lines)               # deploy-pull.sh leaves the data alone
+        # Without the table it is neither answer, so the deploy stops.
+        self.assertNotIn(lines[0], ("no table: 0", "no table: 3"), result.stdout)
 
 
 if __name__ == "__main__":
