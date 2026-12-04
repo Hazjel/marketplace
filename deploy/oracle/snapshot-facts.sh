@@ -10,13 +10,21 @@
 # show here. Their contents travel in the dump, whose digest is in SHA256SUMS.
 # Credentials come from .env and reach docker by variable name, never as
 # arguments. Works on both hosts: the container names are the same.
+#
+# All or nothing: the facts are collected in a temporary file and printed only
+# when every query and every hash succeeded. Any failure exits non-zero and
+# prints nothing, so two incomplete lists can never look like a match.
 set -eu
 
 cd "$(dirname "$0")/../.."
+umask 077
+out=$(mktemp)
+trap 'rm -f "$out" "$out.uploads"' EXIT
 # Same reader as scripts/backup-db.sh.
 env_val() { sed -n "s/^$1=//p" .env | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"; }
 or() { if [ -n "$1" ]; then echo "$1"; else echo "$2"; fi; }
 
+{
 echo "# postgres: rows per table"
 PGPASSWORD="$(env_val DB_PASSWORD)" docker exec -e PGPASSWORD "$(or "$(env_val DB_HOST)" shared-postgres)" \
     psql -h 127.0.0.1 -U "$(env_val DB_USERNAME)" -d "$(or "$(env_val DB_DATABASE)" blukios)" -At -F ' ' -c "
@@ -33,4 +41,9 @@ MONGO_DB="$(or "$(env_val DB_MONGO_DATABASE)" blukios_mongo)" MONGO_AUTH="$(or "
         db.getCollectionNames().sort().forEach(name => print(name, db.getCollection(name).countDocuments({})));'
 
 echo "# uploads: sha256 and path"
-( cd api-blue/storage/app && find public -type f ! -name .gitignore -exec sha256sum {} + | sort -k 2 )
+} > "$out"
+# Not in one pipeline with sort: a pipeline reports only its last command, and
+# a file that cannot be read has to stop this script.
+( cd api-blue/storage/app && find public -type f ! -name .gitignore -exec sha256sum {} + ) > "$out.uploads"
+sort -k 2 "$out.uploads" >> "$out"
+cat "$out"
