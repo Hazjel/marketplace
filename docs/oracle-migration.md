@@ -253,13 +253,16 @@ another backup. The script gets there with the next deploy after the merge.
 ```bash
 # current server
 cd ~/testingDeploy/marketplace && sh deploy/oracle/snapshot.sh take
-# SNAPSHOT OK created_at=<value> stamp=<stamp>     <- write both down. Anything else: stop.
+# SNAPSHOT OK created_at=<value> stamp=<stamp> dir=<directory>     <- write all three down. Anything else: stop.
 ```
 
 `take` runs `scripts/backup-db.sh --with-facts` and accepts only a backup
 that this very run published: exit 0, or exit 3 (the backup is in place,
 only `ops:backup-done` failed; it says so). On any other exit the old
-backup is still in `latest/` and `take` prints `STOP`. On a site that is
+backup is still in `latest/` and `take` prints `STOP`. `dir=` is where the
+backup is: `backups/blukios/latest` in the home of the user who ran `take`,
+which is what the copy below reads. Run `take` as that user, not through
+`sudo` (it refuses: the backup would go to root's home). On a site that is
 not frozen the facts are a few seconds younger than the dumps; if the
 restore below reports a difference for that reason, take another backup.
 
@@ -557,7 +560,7 @@ refused: go to Rollback instead.
 
    ```bash
    sh deploy/oracle/snapshot.sh take
-   # SNAPSHOT OK created_at=<value> stamp=<stamp>      <- write both down
+   # SNAPSHOT OK created_at=<value> stamp=<stamp> dir=<directory>      <- write all three down
    ```
 
    Only that line means a backup of the frozen data exists. `STOP: …` means
@@ -688,17 +691,24 @@ is back as it was.
    application again. It stays held until Enter is pressed. **Press Enter
    only when the whole rollback is finished** (after step 6).
 
-   **Phase A, run in rehearsal** (its input was closed there, so it did not
-   wait at the end).
+   Only the lock needs root. The two scripts run as the login user
+   (`sudo -H -u "$(id -un)"`), so the backup goes to that user's
+   `backups/blukios/latest`, which step 3 copies. Run as root it would go to
+   `/root/backups/blukios`, and step 3 would copy the older weekly backup
+   instead; `take` refuses to run that way.
+
+   **Phase A, run in rehearsal** (as a login user with `sudo`; while it
+   waited for Enter, a deploy could not take the lock).
 
    ```bash
    cd /home/ubuntu/marketplace
-   sudo flock -n /var/lib/blukios-deploy/lock sh -c '
+   sudo flock -n /var/lib/blukios-deploy/lock sudo -H -u "$(id -un)" sh -c '
      sh deploy/oracle/freeze.sh; rc=$?
      [ "$rc" = 0 ] || [ "$rc" = 4 ] || exit "$rc"
      sh deploy/oracle/snapshot.sh take || exit 1
      echo "The deploy lock is held. Press Enter only when the rollback is finished."; read -r _
    '
+   # SNAPSHOT OK created_at=<value> stamp=<stamp> dir=/home/ubuntu/backups/blukios/latest      <- write all three down
    ```
 
    `flock -n` fails at once if a deploy still holds the lock: repeat step 1.
@@ -707,12 +717,33 @@ is back as it was.
    ([Idempotency results](#idempotency-results-in-redis)).
 3. **Decide what happens to what the VM accepted** (orders, payments,
    uploads since step 9). Either the owner accepts losing it, or it is
-   carried back: copy the backup from step 2 to the current server the way
-   it came (section 4), and restore it into the shared instances there. That
-   needs the admin, and `snapshot.sh restore` must **not** be used on that
-   server (it refuses there): the instances are shared. Compare with
-   `snapshot-facts.sh` on both sides afterwards. The longer the VM served,
-   the more there is to carry back.
+   carried back. What is carried back is the backup of step 2 and no other:
+   the directory its `SNAPSHOT OK` line printed, with that `created_at`. The
+   weekly backup (section 10) is written to the same `latest/`, so the copy
+   is checked on the current server before anyone restores from it:
+
+   **Phase B, not yet run** (`check` ran in rehearsal, on a copy of the
+   backup of step 2 and on a copy of a weekly one, which it refused).
+
+   ```bash
+   # laptop (Git Bash). One command, chained: a failed step ends it.
+   stamp=<stamp from step 2>
+   mkdir "blukios-rollback-$stamp" &&
+     scp 'ubuntu@<vm-public-ip>:backups/blukios/latest/*' "blukios-rollback-$stamp/" &&
+     ssh fatihtesting@100.77.244.19 "mkdir -m 700 rollback-$stamp" &&
+     scp "blukios-rollback-$stamp"/* "fatihtesting@100.77.244.19:rollback-$stamp/" &&
+     echo "COPY OK rollback-$stamp"
+   # current server
+   cd ~/testingDeploy/marketplace && sh deploy/oracle/snapshot.sh check ~/rollback-<stamp> '<created_at from step 2>'
+   # CHECK OK created_at=<value>      Anything else: stop, nothing is restored from this copy.
+   ```
+
+   Restoring it into the shared instances there needs the admin, and
+   `snapshot.sh restore` must **not** be used on that server (it refuses
+   there): the instances are shared. Afterwards the output of
+   `sh deploy/oracle/snapshot-facts.sh` on the current server must equal
+   `~/rollback-<stamp>/facts.txt` (`diff`). The longer the VM served, the
+   more there is to carry back.
 4. **Point both names back.** For each name: delete the DNS record created
    in step 9 and re-create the one noted in section 6 (same type, target
    and proxy setting). Check in the old tunnel that both routes are still

@@ -7,8 +7,10 @@
 #       On the source, frozen (deploy/oracle/freeze.sh). Runs
 #       scripts/backup-db.sh --with-facts and accepts the result only if that
 #       run published a new backup: exit 0, or 3 (in place, only
-#       ops:backup-done failed). Prints the backup's created_at: it names the
-#       backup in the next two steps.
+#       ops:backup-done failed). Prints the backup's created_at, which names
+#       the backup in the next two steps, and the directory it is in. Run it
+#       as the login user: through sudo it refuses, because the backup would
+#       go to root's home, where the copy step does not look.
 #   snapshot.sh check DIR CREATED_AT
 #       DIR holds exactly that backup, whole: created_at matches and every
 #       file, facts.txt included, matches SHA256SUMS.
@@ -19,6 +21,7 @@
 set -eu
 
 cd "$(dirname "$0")/../.."
+given=${BACKUP_DIR:-}
 BACKUP_DIR="${BACKUP_DIR:-$HOME/backups/blukios}"
 state=${STATE_DIRECTORY:-/var/lib/blukios-deploy}
 required="postgres.dump mongo.archive.gz storage.tar.gz created_at facts.txt"
@@ -35,6 +38,10 @@ check() {   # $1 directory, $2 the created_at it must hold
 }
 
 take() {
+    # sudo resets HOME: the default directory would be root's, not the one the
+    # copy step reads as the login user (the weekly backup lives there).
+    [ -n "$given" ] || [ "$(id -u)" != 0 ] || [ "${SUDO_USER:-root}" = root ] ||
+        stop "started through sudo: the backup would go to $BACKUP_DIR, not to $SUDO_USER's backups/blukios, which the copy reads. Run take as $SUDO_USER (sudo -H -u $SUDO_USER ...), or set BACKUP_DIR"
     started=$(date +%s)
     rc=0
     sh scripts/backup-db.sh --with-facts || rc=$?
@@ -46,7 +53,7 @@ take() {
     created=$(cat "$BACKUP_DIR/latest/created_at")
     [ "$(date -d "$created" +%s)" -ge "$started" ] || stop "latest/ is from $created, before this run started"
     check "$BACKUP_DIR/latest" "$created"
-    echo "SNAPSHOT OK created_at=$created stamp=$(echo "$created" | tr -d ':+-' | cut -c1-15)"
+    echo "SNAPSHOT OK created_at=$created stamp=$(echo "$created" | tr -d ':+-' | cut -c1-15) dir=$(cd "$BACKUP_DIR/latest" && pwd)"
 }
 
 restore() {   # $1 directory, $2 the created_at it must hold

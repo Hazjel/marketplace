@@ -86,8 +86,9 @@ class Checkout(unittest.TestCase):
     def run_script(self, rel, *args, **extra_env):
         env = dict(
             os.environ, STUB=str(self.stub), STATE_DIRECTORY=str(self.state), BACKUP_DIR=str(self.tmp / "backups"),
-            PATH=f"{self.stub}{os.pathsep}{os.environ['PATH']}", **extra_env,
-        )
+            PATH=f"{self.stub}{os.pathsep}{os.environ['PATH']}",
+        ) | extra_env
+        env = {name: value for name, value in env.items() if value is not None}   # NAME=None: not set at all
         result = subprocess.run(["sh", str(self.repo / rel), *args], env=env, capture_output=True, text=True, timeout=120)
         calls = self.stub / "calls"
         self.calls = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
@@ -158,6 +159,29 @@ class SnapshotTests(Checkout):
         self.assertIn("  facts.txt\n", listed)
         self.assertIn(hashlib.sha256((self.latest / "facts.txt").read_bytes()).hexdigest(), listed)
         self.assertIn("users 5", (self.latest / "facts.txt").read_text(encoding="utf-8"))
+
+    def test_take_names_the_directory_it_wrote_which_is_under_HOME_by_default(self):
+        home = self.tmp / "home" / "ubuntu"
+        self.assertEqual(self.run_script(self.SNAPSHOT, "take", BACKUP_DIR=None, SUDO_USER=None, HOME=str(home)), 0, self.output)
+        latest = home / "backups" / "blukios" / "latest"
+        self.assertIn(f" dir={latest}\n", self.stdout)
+        self.assertTrue((latest / "facts.txt").exists())
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "needs root, as under sudo; runs in the CI image")
+    def test_take_through_sudo_stops_instead_of_writing_where_the_copy_does_not_read(self):
+        # What `sudo sh -c '... snapshot.sh take'` hands the script on the VM:
+        # root, root's HOME, and the login user's name in SUDO_USER. That user's
+        # backups/blukios (the weekly backup) is what the copy step would read.
+        roots_home = self.tmp / "home" / "root"
+        sudo = {"BACKUP_DIR": None, "SUDO_USER": "ubuntu", "HOME": str(roots_home)}
+        self.assertNotEqual(self.run_script(self.SNAPSHOT, "take", **sudo), 0)
+        self.assertIn("STOP: started through sudo", self.output)
+        self.assertNotIn("SNAPSHOT OK", self.output)
+        self.assertNoCall("pg_dump")
+        self.assertFalse((roots_home / "backups").exists())
+        # A directory given on purpose is taken, also under sudo.
+        self.assertEqual(self.run_script(self.SNAPSHOT, "take", **(sudo | {"BACKUP_DIR": str(self.tmp / "backups")})), 0, self.output)
+        self.assertIn(f" dir={self.latest}\n", self.stdout)
 
     def test_take_stops_when_the_backup_fails_and_an_older_one_is_still_in_latest(self):
         self.assertEqual(self.take()[0], 0, self.output)
