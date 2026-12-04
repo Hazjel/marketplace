@@ -320,9 +320,10 @@ GitHub Actions (`.github/workflows/ci.yml`) runs the same tests on every PR and 
 `main`. It also builds the five production images for `linux/amd64` and `linux/arm64` (the
 arm64 legs natively on `ubuntu-24.04-arm`): a PR only builds them, a push to `main` pushes
 `ghcr.io/hazjel/marketplace-*:<sha>-<arch>`, and the job `Image manifests` joins them into
-the multi-arch tags `:<sha>` and `:main` only when both platforms were pushed (an image with
-one failed leg gets neither tag; Jenkins then builds it on the server, the Oracle VM does
-not deploy that commit). A failed image leg makes a PR's run red. The frontend images take
+a multi-arch index under `:<sha>-staging`. Only when that index lists exactly the two pushed
+images is it given the names `:<sha>` and `:main` (an image with a failed leg or a wrong
+index gets neither; Jenkins then builds it on the server, the Oracle VM does not deploy that
+commit). A failed image leg makes a PR's run red. The frontend images take
 their compose build args from repository **variables** (Settings → Secrets and variables →
 Actions → Variables): `MIDTRANS_CLIENT_KEY`, `REVERB_APP_KEY`, `BUYER_APP_URL`,
 `SELLER_APP_URL`. They are public values baked into the browser bundle, never secrets; a
@@ -343,7 +344,9 @@ nothing mounted). Only after that does it check the commit out, recreate the app
 and record the commit, once `/api/health` reports it and both frontends serve its
 `build-commit.txt` within 180 seconds. A red, running or unknown CI run deploys nothing; a
 missing image or a failed migration leaves checkout, version and containers as they were;
-one run at a time (`flock`); `--force` redeploys the recorded commit, CI still required.
+one run at a time (`flock`); `--force` redeploys the recorded commit, CI still required
+(exit 1 if nothing was done). A database without any role gets roles and permissions
+(`ProductionSeeder`) before the application starts.
 GitHub stores no secret for the VM, and the deploy state lives where only root can write.
 Regression tests: `ci/tests/test_deploy_pull.py`.
 
@@ -387,7 +390,11 @@ Deploy on the current server is in-place, driven by the `Deploy` stage on `main`
   fails.
 
 On the Oracle VM the whole stack is one Compose project with a memory limit per service
-(8,576 MiB of the VM's 12 GB) and no published port except nginx on `127.0.0.1`. Every
+(8,448 MiB of the VM's 12 GB, 8,576 MiB while a deploy migrates) and no published port
+except nginx on `127.0.0.1`. The cutover's data steps are scripts that stop rather than go
+on unverified: `deploy/oracle/freeze.sh` (maintenance, drain the queue, stop the workers),
+`deploy/oracle/snapshot.sh take | check | restore` (a backup bound to its facts, checked,
+restored under the deploy lock and compared). Every
 compose command there goes through `sh deploy/oracle/compose.sh`. Run artisan commands as
 `sh deploy/oracle/compose.sh exec -u www-data api php artisan …`: a log file created by
 root blocks logging for the other containers until the next day.
@@ -399,7 +406,8 @@ Weekly, Sunday 02:20 (server cron). `scripts/backup-db.sh` dumps Blukios' own Po
 **restores the Postgres dump into a throwaway container** (same image, no network,
 removed afterwards; `shared-postgres` is not touched) before it counts. It also archives
 the uploaded files (`api-blue/storage/app/public` → `storage.tar.gz`, listed back before
-it counts) and writes `SHA256SUMS` over all of it. Only one backup
+it counts) and writes `SHA256SUMS` over all of it, then checks the staged files against it
+once more before they replace the previous backup. Only one backup
 is kept, `~/backups/blukios/latest/`: a verified run replaces it, a failed run leaves it,
 and two runs never overlap (`flock`). Exit status 3 means the backup is in place but
 `ops:backup-done` could not be recorded.
@@ -416,9 +424,10 @@ was off), copying `latest/` to `%USERPROFILE%\backups\blukios` (log:
 `%USERPROFILE%\backups\blukios-pull.log`). It needs the laptop's SSH key for the
 server and Tailscale up. The server is the current one unless `-Remote user@host` (or the
 environment variable `BLUKIOS_BACKUP_REMOTE`) names another, as it will after the move.
-The laptop's copy is replaced only when every file matches the server's `SHA256SUMS`; a
-backup from before that file existed is taken only while the laptop holds no verified copy.
-The log says which, and why a copy was refused.
+The laptop's copy is replaced only when every file the server lists in `SHA256SUMS` arrived
+and matches; a backup from before that file existed is taken only while the laptop's copy
+holds neither uploads nor `SHA256SUMS`, and uploads without `SHA256SUMS` are never taken.
+One pull runs at a time. The log says which case it was, and why a copy was refused.
 
 Install on the server once, as the deploy user:
 
