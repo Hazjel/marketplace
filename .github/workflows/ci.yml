@@ -304,11 +304,15 @@ jobs:
   # Joins the per-platform tags into one multi-arch tag per image, and only
   # when both platforms were pushed: :<sha> and :main never name an image that
   # lacks linux/amd64 (the current server) or linux/arm64 (the Oracle VM). The
-  # per-platform tags stay in the registry either way. :main moves only after
-  # :<sha> was read back with both platforms. A failed image shows as this
-  # job's failure and as ::error lines; continue-on-error keeps the run green
-  # for the same reason as above, and scripts/deploy-pull.sh then finds no
-  # :<sha> and deploys nothing.
+  # index is first built under :<sha>-staging, which nothing pulls. Only when
+  # it lists exactly the two images the legs pushed (platform and digest) is
+  # that same index, by digest, given the names :<sha> and then :main. So
+  # :<sha> exists only for an image that passed, and scripts/deploy-pull.sh,
+  # which needs :<sha> of all five images, cannot deploy a commit that did not.
+  # The per-platform tags stay in the registry either way. A failed image
+  # shows as this job's failure and as ::error lines; continue-on-error keeps
+  # the run green for the same reason as above (Jenkins then finds no :<sha>
+  # and builds on the server).
   image-manifests:
     name: Image manifests
     needs: images
@@ -336,6 +340,7 @@ jobs:
           failed=""
           for image in marketplace-api marketplace-chat-service marketplace-recommendation-service marketplace-frontend marketplace-frontend-seller; do
             sha_tag="$REPO/$image:$GITHUB_SHA"
+            staging="$sha_tag-staging"
             missing=""
             for arch in amd64 arm64; do
               if ! docker buildx imagetools inspect "$sha_tag-$arch" > /dev/null 2>&1; then
@@ -347,21 +352,36 @@ jobs:
               failed=1
               continue
             fi
-            if ! docker buildx imagetools create -t "$sha_tag" "$sha_tag-amd64" "$sha_tag-arm64"; then
+            if ! docker buildx imagetools create -t "$staging" "$sha_tag-amd64" "$sha_tag-arm64"; then
               failed=1
               continue
             fi
-            platforms=$(docker buildx imagetools inspect "$sha_tag" --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}')
-            both=1
-            for platform in linux/amd64 linux/arm64; do
-              case " $platforms " in *" $platform "*) ;; *) both="" ;; esac
+            platforms='{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}}@{{.Digest}} {{end}}'
+            entries=$(docker buildx imagetools inspect "$staging" --format "$platforms")
+            verified=1
+            for arch in amd64 arm64; do
+              # The image a leg pushed: the tag's own manifest, or, if the
+              # tag is itself an index, its entry for that platform. (For a
+              # plain manifest the template has nothing to range over and
+              # the command fails; that is the first case.)
+              expected=""
+              for entry in $(docker buildx imagetools inspect "$sha_tag-$arch" --format "$platforms" 2> /dev/null); do
+                case "$entry" in "linux/$arch@"*) expected=$entry ;; esac
+              done
+              [ -n "$expected" ] || expected="linux/$arch@$(docker buildx imagetools inspect "$sha_tag-$arch" --format '{{.Manifest.Digest}}')"
+              case " $entries " in *" $expected "*) ;; *) verified="" ;; esac
             done
-            if [ -z "$both" ]; then
-              echo "::error::$sha_tag lists '$platforms', not both platforms: :main is not moved"
+            if [ -z "$verified" ]; then
+              echo "::error::$staging lists '$entries', not the two images the legs pushed: :$GITHUB_SHA and :main are not created"
               failed=1
               continue
             fi
-            docker buildx imagetools create -t "$REPO/$image:main" "$sha_tag" || failed=1
+            index=$(docker buildx imagetools inspect "$staging" --format '{{.Manifest.Digest}}')
+            if docker buildx imagetools create -t "$sha_tag" "$REPO/$image@$index"; then
+              docker buildx imagetools create -t "$REPO/$image:main" "$REPO/$image@$index" || failed=1
+            else
+              failed=1
+            fi
           done
           [ -z "$failed" ]
 
