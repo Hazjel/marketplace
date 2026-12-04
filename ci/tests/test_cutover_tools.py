@@ -31,7 +31,7 @@ fi
 echo "$me $*" >> "$STUB/calls"
 case "$*" in
     "network ls "*) val shared_network "" ;;
-    *" psql "*transactions*) val recent_checkouts "0 -" ;;
+    *" psql "*transactions*) [ ! -e "$STUB/checkout_count_fails" ] || { echo "psql: FATAL: password authentication failed" >&2; exit 2; }; val recent_checkouts "0 -" ;;
     *" psql "*) [ ! -e "$STUB/psql_fails" ] || exit 1; val table_counts "products 2
 users 1" ;;
     *" mongosh "*) [ ! -e "$STUB/mongo_fails" ] || exit 1; val collection_counts "variants 3" ;;
@@ -223,13 +223,15 @@ class SnapshotTests(Checkout):
         target, created = self.copy()
         self.assertEqual(self.run_script(self.SNAPSHOT, "check", str(target), created), 0, self.output)
         damage = {
-            "another backup's created_at": lambda: self.run_script(self.SNAPSHOT, "check", str(target), "2026-11-08T02:35:00+07:00"),
-            "a changed dump": lambda: ((target / "postgres.dump").write_text("other", encoding="utf-8"), self.run_script(self.SNAPSHOT, "check", str(target), created))[1],
-            "facts changed after the backup": lambda: ((target / "facts.txt").write_text("users 6\n", encoding="utf-8"), self.run_script(self.SNAPSHOT, "check", str(target), created))[1],
+            "another backup's created_at": lambda copy: self.run_script(self.SNAPSHOT, "check", str(copy), "2026-11-08T02:35:00+07:00"),
+            "a changed dump": lambda copy: ((copy / "postgres.dump").write_text("other", encoding="utf-8"), self.run_script(self.SNAPSHOT, "check", str(copy), created))[1],
+            "facts changed after the backup": lambda copy: ((copy / "facts.txt").write_text("users 6\n", encoding="utf-8"), self.run_script(self.SNAPSHOT, "check", str(copy), created))[1],
         }
-        for name, run in damage.items():
+        for number, (name, run) in enumerate(damage.items()):
             with self.subTest(name):
-                self.assertNotEqual(run(), 0)
+                copy = self.tmp / f"restore-{number}"       # its own copy: one kind of damage each
+                shutil.copytree(target, copy)
+                self.assertNotEqual(run(copy), 0)
                 self.assertIn("STOP:", self.output)
 
     def test_check_refuses_a_backup_without_facts(self):
@@ -353,6 +355,13 @@ class FreezeTests(Checkout):
         self.index("stop blue-queue")     # frozen all the same
         for secret in SECRETS:
             self.assertNotIn(secret, "\n".join(self.calls) + self.output)
+
+    def test_unreadable_checkout_count_is_frozen_but_not_cleared_to_go_on(self):
+        (self.stub / "checkout_count_fails").touch()
+        self.assertEqual(self.run_script(self.FREEZE), 5, self.output)      # not psql's own status, which reads as "not frozen"
+        self.assertIn("STOP: frozen, but the checkouts of the last 24 hours could not be counted", self.output)
+        self.assertNotIn("FROZEN:", self.output)
+        self.index("stop blue-queue")
 
 
 # docker and redis-cli for the runbook's export of idempotency results.

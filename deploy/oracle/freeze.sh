@@ -13,7 +13,8 @@
 #      a customer's retry could still need (Redis itself is not copied)
 #
 # Exit status: 0 frozen; 4 frozen, but step 5 found checkouts (read the
-# runbook before going on); anything else: not frozen, a line says why.
+# runbook before going on); 5 frozen, but step 5 could not count them (do not
+# go on); anything else: not frozen, a line says why.
 # Run it again after fixing the cause: every step can be repeated.
 set -eu
 
@@ -56,7 +57,11 @@ echo "5/5 checkouts in the last 24 hours (idempotency results live in Redis that
 # database's (UTC), so this looks back further than 24 hours, never less.
 recent=$(PGPASSWORD="$(env_val DB_PASSWORD)" docker exec -e PGPASSWORD "$(or "$(env_val DB_HOST)" shared-postgres)" \
     psql -h 127.0.0.1 -U "$(env_val DB_USERNAME)" -d "$(or "$(env_val DB_DATABASE)" blukios)" -At -F ' ' -c \
-    "select count(*), coalesce(max(created_at)::text, '-') from transactions where created_at > now() - interval '24 hours'")
+    "select count(*), coalesce(max(created_at)::text, '-') from transactions where created_at > now() - interval '24 hours'") || {
+    echo "STOP: frozen, but the checkouts of the last 24 hours could not be counted (the query failed, see above)." >&2
+    echo "Fix the cause and run this again; do not go on without the count." >&2
+    exit 5
+}
 if [ "${recent%% *}" != 0 ]; then
     echo "FROZEN, BUT: ${recent%% *} checkout(s) in the last 24 hours, the latest at ${recent#* }." >&2
     echo "Their idempotency results are in this host's Redis and would not exist on the other side." >&2

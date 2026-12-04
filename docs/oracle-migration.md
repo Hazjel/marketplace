@@ -546,6 +546,10 @@ refused: go to Rollback instead.
      retry and must get their first answer again. Read
      [Idempotency results](#idempotency-results-in-redis) and decide there
      before going on.
+   - `exit 5` (`STOP: frozen, but the checkouts … could not be counted`):
+     the source is frozen like at `exit 0`, but Postgres did not answer the
+     count. Fix the cause and run `freeze.sh` again; do not go on, and do not
+     roll back for this alone.
    - anything else (`STOP: …`): not frozen. A job that will not finish, or a
      delayed job, is a decision for the owner, not something to delete. The
      old site comes back with the three commands at the top of section 9.
