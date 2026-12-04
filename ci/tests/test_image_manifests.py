@@ -31,6 +31,7 @@ shift 2
 line_of() { grep "^$1 " "$STUB/registry" | tail -n 1; }
 case "$1" in
     inspect)
+        tag=$2
         line=$(line_of "$2") || exit 1
         [ -n "$line" ] || exit 1
         set -- $line "$@"
@@ -38,7 +39,11 @@ case "$1" in
         entries=$(echo "$line" | cut -d' ' -f3-)
         case "$*" in
             *"range .Manifest.Manifests"*) [ -n "$entries" ] || { echo "ERROR: can't evaluate field Manifests" >&2; exit 1; }; echo "$entries" ;;
-            *".Manifest.Digest"*) echo "$digest" ;;
+            *".Manifest.Digest"*)
+                echo "$digest"
+                # Someone pushes something else under the staging name right after its digest was read.
+                case "$tag" in *-staging) [ ! -e "$STUB/staging_moves_after_check" ] ||
+                    echo "$tag sha256:pushed-later linux/amd64@sha256:not-checked linux/arm64@sha256:not-checked-either" >> "$STUB/registry" ;; esac ;;
         esac ;;
     create)
         [ ! -e "$STUB/create_fails" ] || exit 1
@@ -145,6 +150,17 @@ class ImageManifestTests(unittest.TestCase):
                     self.assertEqual(self.published(image), [])        # neither :<sha> nor :main
                     self.assertIn(f"{image}:{SHA}-staging", self.digests)   # only the name nothing pulls
                 (self.stub / flaw).unlink()
+
+    def test_public_tags_are_the_checked_index_by_digest_not_whatever_staging_names_later(self):
+        (self.stub / "staging_moves_after_check").touch()
+        self.assertEqual(self.publish({image: ["amd64", "arm64"] for image in IMAGES}), 0, self.output)
+        registry = (self.stub / "registry").read_text(encoding="utf-8").splitlines()
+        for image in IMAGES:
+            staged = [line.split()[1] for line in registry if line.startswith(f"{REPO}/{image}:{SHA}-staging ")]
+            self.assertEqual(staged[1:], ["sha256:pushed-later"])       # the staging name did move
+            for tag in (f"{image}:{SHA}", f"{image}:main"):
+                self.assertEqual(self.digests[tag], staged[0])          # the index that was checked
+                self.assertEqual(self.platforms[tag], BOTH)
 
     def test_failed_create_fails_the_step(self):
         (self.stub / "create_fails").touch()
