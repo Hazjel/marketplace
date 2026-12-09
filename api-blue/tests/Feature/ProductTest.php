@@ -48,7 +48,7 @@ class ProductTest extends TestCase
             'description' => 'Kaos nyaman',
             'price' => 50000,
             'stock' => 100,
-            'weight' => 200,
+            'weight' => 2,
             'condition' => 'new',
             'product_images' => [
                 ['image' => UploadedFile::fake()->image('photo1.jpg'), 'is_thumbnail' => true],
@@ -93,7 +93,7 @@ class ProductTest extends TestCase
             'description' => 'desc',
             'price' => 10000,
             'stock' => 1,
-            'weight' => 100,
+            'weight' => 1,
             'condition' => 'new',
             'product_images' => [
                 ['image' => UploadedFile::fake()->image('p.jpg'), 'is_thumbnail' => true],
