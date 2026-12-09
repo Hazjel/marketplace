@@ -354,7 +354,7 @@ Route::middleware('auth:sanctum')->group(function () {
 
 // Auth routes
 Route::middleware('throttle:6,1')->group(function () {
-    Route::post('register', [AuthController::class, 'register']);
+    Route::post('register', [AuthController::class, 'register'])->middleware('throttle:register');
     Route::post('login', [AuthController::class, 'login']);
 });
 
