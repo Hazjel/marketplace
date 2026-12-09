@@ -228,7 +228,7 @@ class TransactionRepository implements TransactionRepositoryInterface
         $destinationId = (int) ($data['address_id'] ?? 0);
 
         if ($originId <= 0 || $destinationId <= 0) {
-            throw new Exception('Alamat pengiriman atau alamat toko belum lengkap.');
+            throw new Exception('Alamat pengiriman atau alamat toko belum lengkap.', 422);
         }
 
         $couriers = $this->shippingGateway->calculateCosts(
@@ -249,7 +249,7 @@ class TransactionRepository implements TransactionRepositoryInterface
 
         // Gagal di sini lebih baik daripada diam-diam memakai angka kiriman
         // client: kalau opsinya tidak ada, harganya tidak bisa dipertanggungjawabkan.
-        throw new Exception('Opsi pengiriman yang dipilih tidak tersedia. Silakan pilih ulang kurir.');
+        throw new Exception('Opsi pengiriman yang dipilih tidak tersedia. Silakan pilih ulang kurir.', 422);
     }
 
     /**

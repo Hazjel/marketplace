@@ -150,8 +150,10 @@ class TransactionController extends Controller implements HasMiddleware
         }
     }
 
-    // 422: Saldo Blukios spent by a concurrent checkout; 502: Midtrans could
-    // not create the payment (the orders are already cancelled). Else 500.
+    // 422: the buyer has to change the order (own store, shipping option or
+    // address not usable, Saldo Blukios spent by a concurrent checkout); 502:
+    // Midtrans could not create the payment (the orders are already
+    // cancelled). Else 500, which is what the ops 5xx alert counts.
     private function checkoutErrorResponse(\Exception $e)
     {
         $code = in_array($e->getCode(), [422, 502], true) ? $e->getCode() : 500;
