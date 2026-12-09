@@ -45,6 +45,12 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->append(UpdateLastSeen::class);
         $middleware->append(PrometheusMetrics::class);
         $middleware->append(TrackServerErrors::class);
+        // The auth middleware builds the guest redirect before it throws, and
+        // the default is route('login'), which this API does not have: a call
+        // without "Accept: application/json" died there with a 500. For api/*
+        // there is no redirect; the AuthenticationException renderer below
+        // answers 401.
+        $middleware->redirectGuestsTo(fn (Request $request) => $request->is('api/*') ? null : route('login'));
         $middleware->alias([
             'idempotent' => IdempotencyMiddleware::class,
             'internal' => InternalServiceAuth::class,
@@ -79,8 +85,10 @@ return Application::configure(basePath: dirname(__DIR__))
             }
         });
 
+        // Every api/* request, not only expectsJson(): a client that sends no
+        // Accept header (curl, a webhook sender) gets the same 401 JSON.
         $exceptions->render(function (AuthenticationException $e, $request) {
-            if ($request->expectsJson()) {
+            if ($request->expectsJson() || $request->is('api/*')) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Sesi telah berakhir, silakan login kembali',
