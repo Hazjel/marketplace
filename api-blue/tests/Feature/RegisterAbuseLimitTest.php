@@ -101,6 +101,29 @@ class RegisterAbuseLimitTest extends TestCase
         $this->assertSame(0, User::count());
     }
 
+    /**
+     * Forms the RFC allows and that hide the domain from a pattern on the
+     * plain address. No real mailbox is written this way, so they are refused
+     * as addresses.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function disguisedOwnDomainEmails(): array
+    {
+        return [
+            'comment' => ['admin@(staf)blukios.store'],
+            'domain literal' => ['admin@[blukios.store]'],
+        ];
+    }
+
+    #[DataProvider('disguisedOwnDomainEmails')]
+    public function test_own_domain_email_in_a_disguised_form_cannot_register(string $email): void
+    {
+        $this->register($email)->assertStatus(422)->assertJsonValidationErrors('email');
+
+        $this->assertSame(0, User::count());
+    }
+
     /** @return array<string, array{string}> */
     public static function otherDomainEmails(): array
     {

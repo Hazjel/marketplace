@@ -19,7 +19,9 @@ class RegisterStoreRequest extends FormRequest
             'name' => 'required',
             // The project's own domain: a public sign-up as admin@ or
             // support@blukios.store (incident 2026-12-10) passes for staff.
-            'email' => ['required', 'email', 'unique:users', 'not_regex:/@([a-z0-9-]+\.)*blukios\.store$/i'],
+            // strict: an RFC comment or a domain literal would hide the domain
+            // from the pattern ("admin@(x)blukios.store", "admin@[blukios.store]").
+            'email' => ['required', 'email:rfc,strict', 'unique:users', 'not_regex:/@([a-z0-9-]+\.)*blukios\.store$/i'],
             'password' => ['required', 'string', 'min:8', 'regex:/^(?=.*[A-Z])(?=.*[0-9]).+$/'],
             'role' => 'sometimes|in:buyer',
             'phone_number' => 'nullable|numeric|regex:/^08[0-9]{8,13}$/',
