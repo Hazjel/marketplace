@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Interfaces\EscrowRepositoryInterface;
 use App\Models\Buyer;
 use App\Models\BuyerBalanceHistory;
 use App\Models\Product;
@@ -12,6 +13,7 @@ use App\Models\StoreBalanceHistory;
 use App\Models\Transaction;
 use App\Models\TransactionDetail;
 use App\Models\User;
+use App\Models\Withdrawal;
 use Database\Seeders\PermissionSeeder;
 use Database\Seeders\RoleSeeder;
 use Illuminate\Foundation\Testing\DatabaseTruncation;
@@ -240,17 +242,22 @@ class P0EscrowConcurrencyTest extends TestCase
     }
 
     // Polled with a deadline; what proves the wait is PostgreSQL's own view.
-    private function assertWaitingOnLockHeldBy(int $waiter, int $holder): void
+    private function assertWaitingOnLockHeldBy(int $waiter, int $holder, string $table = 'transactions'): void
     {
         $deadline = microtime(true) + 15;
         do {
+            // Inside a transaction (the withdrawal test polls from the one that
+            // holds the lock) PostgreSQL keeps the first pg_stat_activity
+            // snapshot: `query` would stay what the waiter ran at the first
+            // poll while wait_event and pg_blocking_pids() are live.
+            DB::select('select pg_stat_clear_snapshot()');
             $row = DB::selectOne(
                 'select wait_event_type, wait_event, query, ? = any(pg_blocking_pids(pid)) as blocked from pg_stat_activity where pid = ?',
                 [$holder, $waiter],
             );
             if ($row && $row->wait_event_type === 'Lock' && $row->blocked) {
                 $this->assertContains($row->wait_event, ['transactionid', 'tuple']);
-                $this->assertStringContainsString('from "transactions"', $row->query);
+                $this->assertStringContainsString('from "'.$table.'"', $row->query);
                 $this->assertStringContainsString('for update', $row->query);
 
                 return;
@@ -431,6 +438,46 @@ class P0EscrowConcurrencyTest extends TestCase
         $this->assertNotNull($transaction->stock_restored_at);
         $this->assertEscrowInvariant();
         $this->assertEquals(0, (float) $this->balance->fresh()->pending_balance);
+    }
+
+    /**
+     * The hold must be read under the balance row lock. A withdrawal that
+     * read the ledger first would miss a release that commits while it waits
+     * for the lock, then find that release's money in the balance and pay it
+     * out.
+     */
+    public function test_a_withdrawal_that_waited_for_a_release_holds_the_income_it_released(): void
+    {
+        $transaction = $this->order('P0_WITHDRAW_VS_RELEASE');
+        $holder = (int) DB::selectOne('select pg_backend_pid() as pid')->pid;
+
+        try {
+            // The real release, not yet committed: it holds FOR UPDATE on the
+            // store balance row and has written its 'released' ledger row.
+            DB::beginTransaction();
+            app(EscrowRepositoryInterface::class)->release($transaction);
+
+            $waiter = $this->startWorker(['withdraw', $this->balance->id], 0);
+            $waiterPid = (int) $this->workers[$waiter][2];
+            $this->assertWaitingOnLockHeldBy($waiterPid, $holder, 'store_balances');
+            $this->assertGreaterThan(0, DB::selectOne('select count(*) as n from pg_locks where pid = ? and not granted', [$waiterPid])->n);
+
+            DB::commit();
+            $withdrawal = $this->finishWorker($waiter);
+        } finally {
+            while (DB::transactionLevel() > 0) {
+                DB::rollBack();
+            }
+            $this->stopWorkers();
+        }
+
+        $this->assertFalse($withdrawal['ok'], json_encode($withdrawal));
+        $this->assertSame(422, $withdrawal['code']);
+        $this->assertStringContainsString('Rp 100.000 dari pesanan yang baru selesai masih ditahan 3 hari', $withdrawal['message']);
+        $this->assertStringContainsString('Saldo yang bisa ditarik sekarang: Rp 0.', $withdrawal['message']);
+        $this->assertSame(0, Withdrawal::count());
+        $this->assertEquals(100000, (float) $this->balance->fresh()->balance);
+        $this->assertEscrowInvariant();
     }
 
     public function test_parallel_releases_for_two_orders_keep_the_store_invariant(): void
