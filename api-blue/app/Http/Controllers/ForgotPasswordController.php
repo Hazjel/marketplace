@@ -9,6 +9,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Str;
+use Throwable;
 
 class ForgotPasswordController extends Controller
 {
@@ -19,41 +20,26 @@ class ForgotPasswordController extends Controller
     public function sendResetLink(Request $request)
     {
         $request->validate([
-            'email' => 'required|email|exists:users,email',
+            'email' => 'required|email',
         ], [
             'email.required' => 'Email wajib diisi.',
             'email.email' => 'Format email tidak valid.',
-            'email.exists' => 'Email tidak terdaftar di sistem kami.',
         ]);
 
-        $status = Password::sendResetLink(
-            $request->only('email')
-        );
-
-        if ($status === Password::RESET_LINK_SENT) {
-            return ResponseHelper::jsonResponse(
-                true,
-                'Link reset password telah dikirim ke email Anda. Silakan cek inbox atau folder spam.',
-                null,
-                200
-            );
-        }
-
-        // Throttled: user meminta terlalu sering
-        if ($status === Password::RESET_THROTTLED) {
-            return ResponseHelper::jsonResponse(
-                false,
-                'Terlalu banyak percobaan. Silakan tunggu beberapa saat sebelum mencoba lagi.',
-                null,
-                429
-            );
+        // One answer whatever happened (sent, unknown address, asked again
+        // too soon, mail failed): any difference tells a stranger which
+        // addresses have an account.
+        try {
+            Password::sendResetLink($request->only('email'));
+        } catch (Throwable $e) {
+            report($e);
         }
 
         return ResponseHelper::jsonResponse(
-            false,
-            'Gagal mengirim link reset password. Silakan coba lagi.',
+            true,
+            'Jika email tersebut terdaftar, link reset password sudah dikirim. Silakan cek inbox atau folder spam.',
             null,
-            500
+            200
         );
     }
 
@@ -105,23 +91,14 @@ class ForgotPasswordController extends Controller
             );
         }
 
-        // Token tidak valid atau sudah kadaluarsa
-        if ($status === Password::INVALID_TOKEN) {
+        // Token tidak valid atau sudah kadaluarsa. An unknown email gets the
+        // same answer: a 404 of its own told which addresses have an account.
+        if ($status === Password::INVALID_TOKEN || $status === Password::INVALID_USER) {
             return ResponseHelper::jsonResponse(
                 false,
                 'Token reset password tidak valid atau sudah kadaluarsa. Silakan minta link baru.',
                 null,
                 422
-            );
-        }
-
-        // Email tidak ditemukan
-        if ($status === Password::INVALID_USER) {
-            return ResponseHelper::jsonResponse(
-                false,
-                'Email tidak terdaftar di sistem kami.',
-                null,
-                404
             );
         }
 
