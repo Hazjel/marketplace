@@ -136,9 +136,9 @@ class OrderWeightCapTest extends TestCase
             ->postJson($uri, ['address_id' => 1, 'address' => 'Jl. Uji', 'city' => 'Jakarta', 'postal_code' => '12345'] + $payload);
     }
 
-    private function assertRefused(TestResponse $response): void
+    private function assertRefused(TestResponse $response, string $message = self::REFUSED): void
     {
-        $response->assertStatus(422)->assertJsonPath('message', self::REFUSED);
+        $response->assertStatus(422)->assertJsonPath('message', $message);
 
         $this->assertSame(0, Transaction::count(), 'tidak boleh ada pesanan');
         $this->assertSame(0, $this->snapCalls, 'Midtrans tidak boleh dipanggil');
@@ -197,5 +197,16 @@ class OrderWeightCapTest extends TestCase
         $this->assertSame(2, Transaction::count());
         $this->assertSame(1, $this->snapCalls);
         $this->assertSame([40_000, 40_000], $this->quotedGrams);
+    }
+
+    public function test_multi_store_checkout_refuses_two_orders_for_the_same_store(): void
+    {
+        // 2 x 15 kg twice: each entry is under the cap, the store would ship 60 kg.
+        $product = $this->product($this->storeA, 15);
+
+        $this->assertRefused($this->buy('/api/transaction/checkout', ['orders' => [
+            $this->order([[$product, 2]]),
+            $this->order([[$product, 2]]),
+        ]]), 'Satu checkout hanya boleh berisi satu pesanan per toko. Gabungkan barang dari toko yang sama.');
     }
 }

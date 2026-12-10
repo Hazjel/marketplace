@@ -398,6 +398,13 @@ class TransactionRepository implements TransactionRepositoryInterface
             }
         }
 
+        // One order per store, as the docblock says: two entries for the same
+        // store would each pass the cap above and together ship more.
+        $storeIds = array_map(fn (array $order) => $this->resolveStoreId($order['products']), $orders);
+        if (count(array_unique($storeIds)) < count($storeIds)) {
+            throw new Exception('Satu checkout hanya boleh berisi satu pesanan per toko. Gabungkan barang dari toko yang sama.', 422);
+        }
+
         DB::beginTransaction();
 
         // MongoDB (ProductVariantMongo) TIDAK ikut DB::beginTransaction()
