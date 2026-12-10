@@ -63,6 +63,13 @@ axiosInstance.interceptors.response.use(
       return Promise.reject(error)
     }
 
+    // A refused channel is an answer for Echo, not an error to show: the API
+    // refuses the presence channel to a user who hides their online status,
+    // and a tab that was left open asks again when its websocket reconnects.
+    if (status === 403 && originalRequest.url?.includes('/broadcasting/auth')) {
+      return Promise.reject(error)
+    }
+
     if (status === 401 && !isHandling401) {
       const hadToken = !!Cookies.get('token')
       Cookies.remove('token')
