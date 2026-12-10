@@ -66,8 +66,12 @@ class AuthRepository implements AuthRepositoryInterface
 
     public function login(array $data)
     {
-        $lockKey = 'login_locked_'.md5(strtolower($data['email'] ?? ''));
-        $attemptsKey = 'login_attempts_'.md5(strtolower($data['email'] ?? ''));
+        // Kunci per pasangan (email, IP), bukan per email: lima tebakan salah
+        // dari satu alamat tidak boleh mengunci pemilik akun yang masuk dari
+        // alamat lain dengan password yang benar.
+        $pairHash = self::loginPairHash($data['email'] ?? '');
+        $lockKey = 'login_locked_'.$pairHash;
+        $attemptsKey = 'login_attempts_'.$pairHash;
 
         // Lockout per-IP: ambang lebih longgar (20x) supaya NAT bersama tidak
         // gampang kena, tapi brute force lintas-akun dari satu IP tetap tertahan.
@@ -115,14 +119,20 @@ class AuthRepository implements AuthRepositoryInterface
     }
 
     /**
-     * Hapus hitungan gagal + kunci login per-email. Dipanggil saat login sukses dan
-     * setelah reset password (pemilik yang sah tidak perlu menunggu kunci habis).
+     * Hapus hitungan gagal + kunci login pasangan (email, IP pemanggil). Dipanggil saat
+     * login sukses dan setelah reset password (pemilik yang sah tidak perlu menunggu
+     * kunci habis).
      */
     public static function clearLoginLock(string $email): void
     {
-        $hash = md5(strtolower($email));
+        $hash = self::loginPairHash($email);
         Cache::forget('login_attempts_'.$hash);
         Cache::forget('login_locked_'.$hash);
+    }
+
+    private static function loginPairHash(string $email): string
+    {
+        return md5(strtolower($email).'|'.(request()->ip() ?? 'unknown'));
     }
 
     public function updateProfile(array $data)

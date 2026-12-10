@@ -30,7 +30,7 @@ class PasswordChangeSessionTest extends TestCase
         $user = $this->user();
         $user->createToken('laptop');
         $user->createToken('stolen');
-        $lockKey = 'login_locked_'.md5('korban@blukios.com');
+        $lockKey = 'login_locked_'.md5('korban@blukios.com|127.0.0.1');
         Cache::put($lockKey, true, now()->addMinutes(15));
 
         $this->postJson('/api/password/reset', [
