@@ -69,7 +69,7 @@ class VariantCheckoutTest extends TestCase
             'store_id' => $store->id, 'product_category_id' => $category->id,
             'name' => 'Kaos Variasi', 'slug' => 'kaos-variasi-'.uniqid(),
             'description' => 'D', 'condition' => 'new',
-            'has_variants' => true, 'price' => 100000, 'stock' => 15, 'weight' => 200,
+            'has_variants' => true, 'price' => 100000, 'stock' => 15, 'weight' => 0.2,
         ]);
 
         $variantMurah = ProductVariantMongo::create([
@@ -191,7 +191,7 @@ class VariantCheckoutTest extends TestCase
             'store_id' => $ctx['store']->id, 'product_category_id' => $ctx['product']->product_category_id,
             'name' => 'Produk Tanpa Varian', 'slug' => 'produk-tanpa-varian-'.uniqid(),
             'description' => 'D', 'condition' => 'new',
-            'has_variants' => false, 'price' => 20000, 'stock' => 5, 'weight' => 100,
+            'has_variants' => false, 'price' => 20000, 'stock' => 5, 'weight' => 0.1,
         ]);
 
         $payload = $this->basePayload() + [
@@ -257,7 +257,7 @@ class VariantCheckoutTest extends TestCase
             'store_id' => $ctx['store']->id, 'product_category_id' => $ctx['product']->product_category_id,
             'name' => 'Stok Terbatas', 'slug' => 'stok-terbatas-'.uniqid(),
             'description' => 'D', 'condition' => 'new',
-            'has_variants' => false, 'price' => 5000, 'stock' => 1, 'weight' => 100,
+            'has_variants' => false, 'price' => 5000, 'stock' => 1, 'weight' => 0.1,
         ]);
 
         $payload = $this->basePayload() + [

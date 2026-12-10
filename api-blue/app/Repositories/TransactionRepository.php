@@ -389,6 +389,15 @@ class TransactionRepository implements TransactionRepositoryInterface
             throw new Exception('Saldo Blukios tidak bisa dipakai: Blukios sedang dalam mode demo (pembayaran uji).', 422);
         }
 
+        // The 50 kg cap on a product (incident 2026-12-10) is per unit, so
+        // quantity could still buy tonnes of shipping, which is paid to the
+        // seller (security review F5). Each order is one store's parcel.
+        foreach ($orders as $order) {
+            if ($this->totalWeightGrams($order['products']) > Product::MAX_WEIGHT_KG * 1000) {
+                throw new Exception('Berat total satu pesanan maksimal '.Product::MAX_WEIGHT_KG.' kg per toko. Kurangi jumlah barang atau pisahkan menjadi beberapa pesanan.', 422);
+            }
+        }
+
         DB::beginTransaction();
 
         // MongoDB (ProductVariantMongo) TIDAK ikut DB::beginTransaction()

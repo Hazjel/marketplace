@@ -230,7 +230,7 @@ class CheckoutTrustBoundaryTest extends TestCase
             'description' => 'Deskripsi',
             'condition' => 'new',
             'price' => 50000,
-            'weight' => 500,
+            'weight' => 0.5,
             'stock' => 10,
         ]);
 
