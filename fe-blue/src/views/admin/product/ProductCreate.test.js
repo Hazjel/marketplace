@@ -58,3 +58,35 @@ describe('ProductCreate submit', () => {
     expect(body.has('compare_at_price')).toBe(false)
   })
 })
+
+// The API takes the weight in kilograms (at most 50). The form said grams, so
+// sellers typed 500 for half a kilo and were refused.
+describe('ProductCreate weight field', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    get.mockReset().mockResolvedValue({ data: { data: [] } })
+  })
+
+  const mountForm = async () => {
+    const wrapper = mount(ProductCreate, { global: { stubs: ['RouterLink'] } })
+    await flushPromises()
+    return wrapper
+  }
+
+  it('labels the weight in kilograms', async () => {
+    const wrapper = await mountForm()
+
+    expect(wrapper.text()).toContain('Weight (kg)')
+    expect(wrapper.text()).not.toMatch(/gram/i)
+  })
+
+  it('accepts a fraction of a kilogram', async () => {
+    const wrapper = await mountForm()
+    wrapper.vm.product.weight = 0.5
+    await flushPromises()
+
+    const weight = wrapper.findAll('input[type="number"]').find((input) => input.element.value === '0.5')
+
+    expect(weight.element.checkValidity()).toBe(true)
+  })
+})

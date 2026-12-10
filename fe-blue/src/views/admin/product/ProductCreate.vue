@@ -337,14 +337,15 @@ v-model="product.condition" type="radio" name="condition" class="absolute opacit
       <!-- STEP 2: Stock & Price -->
       <div v-show="currentStep === 2" class="flex flex-col gap-5 animate-fade-in-up">
         <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <p class="font-medium text-custom-grey w-full md:w-1/3">Weight (grams)</p>
+          <p class="font-medium text-custom-grey w-full md:w-1/3">Weight (kg)</p>
           <div class="group/errorState flex flex-col gap-2 w-full" :class="{ invalid: error?.weight }">
             <label class="group relative">
               <div class="input-icon">
                 <img src="@/assets/images/icons/box-2-grey.svg" class="flex size-6 shrink-0 dark:invert" alt="icon" />
               </div>
               <p class="input-placeholder">Masukkan Berat</p>
-              <input v-model="product.weight" type="number" class="custom-input" placeholder="" />
+              <!-- step="any": kilograms are often fractions (0.5), which a number input refuses by default -->
+              <input v-model="product.weight" type="number" step="any" class="custom-input" placeholder="" />
             </label>
           </div>
         </div>
