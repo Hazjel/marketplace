@@ -65,6 +65,24 @@ class User extends Authenticatable implements MustVerifyEmail
     }
 
     /**
+     * What any other user may see of this one: a store's owner on the
+     * storefront, the other party of a chat. Never the email, the
+     * preferences or the rest of the record.
+     *
+     * @return array{id: string, name: string, username: ?string, profile_picture: ?string, last_seen_at: mixed}
+     */
+    public function publicProfile(): array
+    {
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'username' => $this->username,
+            'profile_picture' => $this->profile_picture,
+            'last_seen_at' => $this->last_seen_at,
+        ];
+    }
+
+    /**
      * The attributes that are mass assignable.
      *
      * @var list<string>

@@ -49,7 +49,11 @@ class ChatRepository implements ChatRepositoryInterface
 
         return $contacts->values()
             ->sortByDesc(fn ($contact) => $contact->last_message?->created_at ?? $contact->created_at)
-            ->values();
+            ->values()
+            ->map(fn (User $contact) => array_merge($contact->publicProfile(), [
+                'unread_count' => $contact->getAttribute('unread_count'),
+                'last_message' => $contact->getAttribute('last_message'),
+            ]));
     }
 
     public function getMessages(string $userId, string $otherUserId)
