@@ -8,6 +8,7 @@ use App\Models\Message;
 use App\Models\Product;
 use App\Models\Store;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
@@ -22,7 +23,7 @@ use Illuminate\Support\Facades\Log;
  * panggilan ke Ollama bisa makan beberapa detik -- jangan sampai nge-block
  * response buyer yang baru saja kirim pesan.
  */
-class GenerateAiChatReplyJob implements ShouldQueue
+class GenerateAiChatReplyJob implements ShouldBeUnique, ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
@@ -34,11 +35,23 @@ class GenerateAiChatReplyJob implements ShouldQueue
     // job timeout & HTTP client timeout harus lebih longgar dari itu.
     public int $timeout = 120;
 
+    // One pending reply per buyer and store: a buyer who floods the chat
+    // queues one Ollama call, not one per message. Messages sent while that
+    // reply is pending get no reply of their own. The lock goes when the job
+    // ends; after 5 minutes (both tries and the backoff fit in) it expires
+    // by itself, so a job lost with its worker cannot mute the assistant.
+    public int $uniqueFor = 300;
+
     public function __construct(
         private readonly string $storeId,
         private readonly string $buyerId,
         private readonly string $buyerMessage
     ) {}
+
+    public function uniqueId(): string
+    {
+        return $this->storeId.':'.$this->buyerId;
+    }
 
     public function handle(ChatAssistantInterface $chatAssistant): void
     {
