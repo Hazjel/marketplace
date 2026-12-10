@@ -358,7 +358,8 @@ Route::middleware('auth:sanctum')->group(function () {
 
 // Auth routes
 Route::middleware('throttle:6,1')->group(function () {
-    Route::post('register', [AuthController::class, 'register'])->middleware('throttle:register');
+    // The hourly sign-up limit per IP is in AuthController::register.
+    Route::post('register', [AuthController::class, 'register']);
     Route::post('login', [AuthController::class, 'login']);
 });
 
