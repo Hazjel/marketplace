@@ -120,8 +120,7 @@ class AuthRepository implements AuthRepositoryInterface
 
     /**
      * Hapus hitungan gagal + kunci login pasangan (email, IP pemanggil). Dipanggil saat
-     * login sukses dan setelah reset password (pemilik yang sah tidak perlu menunggu
-     * kunci habis).
+     * login sukses: hitungan dari alamat lain tidak ikut terhapus.
      */
     public static function clearLoginLock(string $email): void
     {
@@ -130,9 +129,30 @@ class AuthRepository implements AuthRepositoryInterface
         Cache::forget('login_locked_'.$hash);
     }
 
+    /**
+     * Batalkan hitungan gagal + kunci login email ini dari SEMUA alamat. Dipanggil
+     * setelah reset password: pemilik yang salah ketik di laptop lalu mereset lewat
+     * ponsel (IP lain) tidak perlu menunggu kunci di laptopnya habis.
+     *
+     * Caranya menaikkan "generasi" email, yang ikut membentuk kunci tiap pasangan,
+     * sehingga semua pasangan lama tidak terbaca lagi dan kedaluwarsa sendiri.
+     * Generasi disimpan tanpa kedaluwarsa: kalau ia kedaluwarsa, kunci yang dibuat
+     * SESUDAH reset ikut batal sebelum waktunya.
+     */
+    public static function voidLoginLocks(string $email): void
+    {
+        $key = self::loginGenerationKey($email);
+        Cache::forever($key, (int) Cache::get($key, 0) + 1);
+    }
+
     private static function loginPairHash(string $email): string
     {
-        return md5(strtolower($email).'|'.(request()->ip() ?? 'unknown'));
+        return md5(strtolower($email).'|'.(request()->ip() ?? 'unknown').'|'.Cache::get(self::loginGenerationKey($email), 0));
+    }
+
+    private static function loginGenerationKey(string $email): string
+    {
+        return 'login_generation_'.md5(strtolower($email));
     }
 
     public function updateProfile(array $data)

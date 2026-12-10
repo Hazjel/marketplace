@@ -4,7 +4,6 @@ namespace Tests\Feature;
 
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Password;
 use Tests\TestCase;
 
@@ -30,8 +29,15 @@ class PasswordChangeSessionTest extends TestCase
         $user = $this->user();
         $user->createToken('laptop');
         $user->createToken('stolen');
-        $lockKey = 'login_locked_'.md5('korban@blukios.com|127.0.0.1');
-        Cache::put($lockKey, true, now()->addMinutes(15));
+        // Locked the way an account gets locked: five wrong passwords. A minute
+        // later (past the route throttle) even the right one is refused.
+        foreach (range(1, 5) as $n) {
+            $this->postJson('/api/login', ['email' => 'korban@blukios.com', 'password' => 'salah-'.$n])
+                ->assertStatus(401);
+        }
+        $this->travel(61)->seconds();
+        $this->postJson('/api/login', ['email' => 'korban@blukios.com', 'password' => 'Password123'])
+            ->assertStatus(429);
 
         $this->postJson('/api/password/reset', [
             'token' => Password::createToken($user),
@@ -41,7 +47,6 @@ class PasswordChangeSessionTest extends TestCase
         ])->assertOk();
 
         $this->assertSame(0, $user->tokens()->count());
-        $this->assertFalse(Cache::has($lockKey));
 
         $this->postJson('/api/login', [
             'email' => 'korban@blukios.com',

@@ -7,6 +7,7 @@ use Database\Seeders\PermissionSeeder;
 use Database\Seeders\RoleSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Password;
 use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
 
@@ -104,6 +105,57 @@ class LoginLockoutTest extends TestCase
         $this->login(self::ATTACKER_IP, 'salah-5')->assertStatus(401);
         $this->travel(61)->seconds();
         $this->login(self::ATTACKER_IP, 'Password123')->assertStatus(429);
+    }
+
+    private function resetPasswordFrom(string $ip, string $email, string $newPassword): void
+    {
+        $this->withServerVariables(['REMOTE_ADDR' => $ip])->postJson('/api/password/reset', [
+            'token' => Password::createToken(User::where('email', $email)->firstOrFail()),
+            'email' => $email,
+            'password' => $newPassword,
+            'password_confirmation' => $newPassword,
+        ])->assertOk();
+    }
+
+    public function test_a_password_reset_from_another_ip_ends_the_lock_on_every_ip(): void
+    {
+        // The owner mistypes five times on the laptop, then resets the
+        // password from the phone, on another network.
+        $this->fiveWrongPasswordsFrom(self::ATTACKER_IP);
+        $this->travel(61)->seconds();
+        $this->login(self::ATTACKER_IP, 'Password123')->assertStatus(429);
+
+        $this->resetPasswordFrom(self::OWNER_IP, 'pemilik@gmail.com', 'Password456');
+
+        // Back on the laptop: no 15 minutes of waiting.
+        $this->login(self::ATTACKER_IP, 'Password456')->assertStatus(200);
+    }
+
+    public function test_a_password_reset_also_clears_the_misses_counted_so_far(): void
+    {
+        foreach (range(1, 4) as $n) {
+            $this->login(self::ATTACKER_IP, 'salah-'.$n)->assertStatus(401);
+        }
+
+        $this->resetPasswordFrom(self::OWNER_IP, 'pemilik@gmail.com', 'Password456');
+
+        // One more miss is the first of a new count, not the fifth.
+        $this->login(self::ATTACKER_IP, 'Password123')->assertStatus(401);
+        $this->travel(61)->seconds();
+        $this->login(self::ATTACKER_IP, 'Password456')->assertStatus(200);
+    }
+
+    public function test_a_password_reset_leaves_the_locks_of_other_accounts_alone(): void
+    {
+        User::factory()->create(['email' => 'lain@gmail.com', 'password' => bcrypt('Password123')]);
+        foreach (range(1, 5) as $n) {
+            $this->login(self::ATTACKER_IP, 'salah-'.$n, 'lain@gmail.com')->assertStatus(401);
+        }
+        $this->travel(61)->seconds();
+
+        $this->resetPasswordFrom(self::OWNER_IP, 'pemilik@gmail.com', 'Password456');
+
+        $this->login(self::ATTACKER_IP, 'Password123', 'lain@gmail.com')->assertStatus(429);
     }
 
     public function test_one_ip_guessing_across_accounts_is_still_locked_after_twenty_misses(): void

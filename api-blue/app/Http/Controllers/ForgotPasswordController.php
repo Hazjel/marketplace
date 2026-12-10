@@ -76,7 +76,7 @@ class ForgotPasswordController extends Controller
                 // Reset biasanya karena lupa ATAU karena akun dibobol: token lama (berlaku
                 // 30 hari) harus mati supaya pemegang sesi curian ikut terlempar keluar.
                 $user->tokens()->delete();
-                AuthRepository::clearLoginLock($user->email);
+                AuthRepository::voidLoginLocks($user->email);
 
                 event(new PasswordReset($user));
             }
