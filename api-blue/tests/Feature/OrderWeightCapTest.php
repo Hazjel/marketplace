@@ -201,12 +201,11 @@ class OrderWeightCapTest extends TestCase
 
     public function test_multi_store_checkout_refuses_two_orders_for_the_same_store(): void
     {
-        // 2 x 15 kg twice: each entry is under the cap, the store would ship 60 kg.
-        $product = $this->product($this->storeA, 15);
-
+        // 2 x 15 kg twice: each entry is under the cap, the store would ship
+        // 60 kg. Two different products, so only comparing stores catches it.
         $this->assertRefused($this->buy('/api/transaction/checkout', ['orders' => [
-            $this->order([[$product, 2]]),
-            $this->order([[$product, 2]]),
+            $this->order([[$this->product($this->storeA, 15), 2]]),
+            $this->order([[$this->product($this->storeA, 15), 2]]),
         ]]), 'Satu checkout hanya boleh berisi satu pesanan per toko. Gabungkan barang dari toko yang sama.');
     }
 }
