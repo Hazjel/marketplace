@@ -56,8 +56,22 @@ class WithdrawalRepository implements WithdrawalRepositoryInterface
         return $query->first();
     }
 
+    /**
+     * Midtrans sandbox payments are test money (security review F2): while
+     * the sandbox is on, no balance may leave as a bank transfer. Read per
+     * request, so switching Midtrans to production needs no code change.
+     */
+    private function refuseInDemoMode(): void
+    {
+        if (! config('midtrans.isProduction')) {
+            throw new Exception('Penarikan dana tidak tersedia: Blukios sedang dalam mode demo (pembayaran uji).', 422);
+        }
+    }
+
     public function create(array $data)
     {
+        $this->refuseInDemoMode();
+
         DB::beginTransaction();
 
         try {
@@ -135,6 +149,10 @@ class WithdrawalRepository implements WithdrawalRepositoryInterface
 
     public function approve(string $id, UploadedFile $proof)
     {
+        // Also here: a withdrawal requested before the mode changed (or
+        // before this rule) must not be paid out. reject() stays open.
+        $this->refuseInDemoMode();
+
         DB::beginTransaction();
 
         try {

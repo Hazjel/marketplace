@@ -382,6 +382,13 @@ class TransactionRepository implements TransactionRepositoryInterface
             throw new Exception('Tidak bisa membeli dari toko sendiri.', 422);
         }
 
+        // Saldo Blukios may hold refunds of Midtrans sandbox payments, which
+        // are test money (security review F2): while the sandbox is on it
+        // cannot pay an order. Refunds into Saldo keep working.
+        if ($useBalance && ! config('midtrans.isProduction')) {
+            throw new Exception('Saldo Blukios tidak bisa dipakai: Blukios sedang dalam mode demo (pembayaran uji).', 422);
+        }
+
         DB::beginTransaction();
 
         // MongoDB (ProductVariantMongo) TIDAK ikut DB::beginTransaction()
