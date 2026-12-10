@@ -221,10 +221,13 @@ class AuthRepository implements AuthRepositoryInterface
 
             if (isset($data['privacy_prefs'])) {
                 $current = $user->privacy_prefs ?? User::DEFAULT_PRIVACY_PREFS;
-                $user->privacy_prefs = array_intersect_key(
+                // Stored as booleans: the "boolean" rule also lets 0, 1, "0"
+                // and "1" through, and a stored 0 is not the false that the
+                // readers of these settings (API and clients) compare with.
+                $user->privacy_prefs = array_map('boolval', array_intersect_key(
                     array_merge($current, $data['privacy_prefs']),
                     User::DEFAULT_PRIVACY_PREFS
-                );
+                ));
             }
 
             $user->save();

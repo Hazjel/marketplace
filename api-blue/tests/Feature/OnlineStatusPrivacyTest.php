@@ -11,6 +11,7 @@ use Database\Seeders\RoleSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Testing\TestResponse;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -105,6 +106,100 @@ class OnlineStatusPrivacyTest extends TestCase
         foreach ($this->lastSeenOfOwnerAsSeenByBuyer() as $where => $lastSeen) {
             $this->assertNull($lastSeen, $where);
         }
+    }
+
+    private function assertOwnerIsShown(): void
+    {
+        foreach ($this->lastSeenOfOwnerAsSeenByBuyer() as $where => $lastSeen) {
+            $this->assertNotNull($lastSeen, $where);
+        }
+        $this->joinPresence($this->owner)->assertOk();
+    }
+
+    private function assertOwnerIsHidden(): void
+    {
+        foreach ($this->lastSeenOfOwnerAsSeenByBuyer() as $where => $lastSeen) {
+            $this->assertNull($lastSeen, $where);
+        }
+        $this->joinPresence($this->owner)->assertStatus(403);
+    }
+
+    private function saveOnlineStatusOfOwner(mixed $value): TestResponse
+    {
+        return $this->actingAs($this->owner, 'sanctum')
+            ->putJson('/api/profile/settings', ['privacy_prefs' => ['show_online_status' => $value]])
+            ->assertOk();
+    }
+
+    /**
+     * Every "off" the settings endpoint accepts (its rule is "boolean").
+     *
+     * @return array<string, array{mixed}>
+     */
+    public static function offValues(): array
+    {
+        return ['false' => [false], 'integer 0' => [0], 'string "0"' => ['0']];
+    }
+
+    #[DataProvider('offValues')]
+    public function test_every_accepted_off_value_hides_the_status_and_is_stored_as_false(mixed $off): void
+    {
+        $this->saveOnlineStatusOfOwner($off)->assertJsonPath('data.privacy_prefs.show_online_status', false);
+
+        $this->assertFalse($this->owner->fresh()->privacy_prefs['show_online_status']);
+        $this->assertOwnerIsHidden();
+    }
+
+    /** @return array<string, array{mixed}> */
+    public static function onValues(): array
+    {
+        return ['true' => [true], 'integer 1' => [1], 'string "1"' => ['1']];
+    }
+
+    #[DataProvider('onValues')]
+    public function test_every_accepted_on_value_shows_the_status_and_is_stored_as_true(mixed $on): void
+    {
+        $this->hideOnlineStatusOf($this->owner);
+
+        $this->saveOnlineStatusOfOwner($on)->assertJsonPath('data.privacy_prefs.show_online_status', true);
+
+        $this->assertTrue($this->owner->fresh()->privacy_prefs['show_online_status']);
+        $this->assertOwnerIsShown();
+    }
+
+    /** @return array<string, array{mixed}> */
+    public static function storedOffValues(): array
+    {
+        return ['integer 0' => [0], 'string "0"' => ['0']];
+    }
+
+    // A row saved before the endpoint stored booleans.
+    #[DataProvider('storedOffValues')]
+    public function test_an_off_value_already_stored_as_a_number_or_string_hides_the_status(mixed $stored): void
+    {
+        $this->owner->forceFill(['privacy_prefs' => ['show_online_status' => $stored]])->save();
+
+        $this->assertSame($stored, $this->owner->fresh()->privacy_prefs['show_online_status']);
+        $this->assertOwnerIsHidden();
+    }
+
+    /** @return array<string, array{array<string, bool>|null}> */
+    public static function unsetPrefs(): array
+    {
+        return [
+            'never saved (null)' => [null],
+            'saved without this key' => [['profile_visible' => false]],
+        ];
+    }
+
+    // Most users never open the privacy page: they are shown, not hidden.
+    #[DataProvider('unsetPrefs')]
+    public function test_a_user_who_never_chose_shows_their_status_and_may_join_presence(?array $prefs): void
+    {
+        $this->owner->forceFill(['privacy_prefs' => $prefs])->save();
+
+        $this->assertSame($prefs, $this->owner->fresh()->privacy_prefs);
+        $this->assertOwnerIsShown();
     }
 
     public function test_a_hidden_sender_has_no_last_seen_in_the_send_response_and_the_broadcast(): void

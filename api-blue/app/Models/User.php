@@ -87,9 +87,11 @@ class User extends Authenticatable implements MustVerifyEmail
      */
     public function showsOnlineStatus(): bool
     {
-        $prefs = $this->getAttribute('privacy_prefs');
+        $prefs = (array) $this->getAttribute('privacy_prefs');
 
-        return ! is_array($prefs) || ($prefs['show_online_status'] ?? true) !== false;
+        // Read as a boolean, not compared with false: a 0 or "0" stored by an
+        // older save means off too. Never saved, or no such key, means on.
+        return filter_var($prefs['show_online_status'] ?? true, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE) !== false;
     }
 
     /**
