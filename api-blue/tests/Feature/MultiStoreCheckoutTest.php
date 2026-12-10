@@ -109,7 +109,7 @@ class MultiStoreCheckoutTest extends TestCase
             'description' => 'x',
             'condition' => 'new',
             'price' => $price,
-            'weight' => 500,
+            'weight' => 0.5,
             'stock' => 5,
         ]);
     }

@@ -62,7 +62,7 @@ class ProductVariantLifecycleTest extends TestCase
             'store_id' => $store->id, 'product_category_id' => $category->id,
             'name' => 'Kaos Variasi', 'slug' => 'kaos-variasi-lc-'.uniqid(),
             'description' => 'D', 'condition' => 'new',
-            'has_variants' => true, 'price' => 100000, 'stock' => 15, 'weight' => 200,
+            'has_variants' => true, 'price' => 100000, 'stock' => 15, 'weight' => 0.2,
         ]);
 
         $variantMurah = ProductVariantMongo::create([

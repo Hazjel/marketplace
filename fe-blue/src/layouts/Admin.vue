@@ -5,6 +5,7 @@ import { useAuthStore } from '@/stores/auth'
 import Sidebar from '@/components/admin/Sidebar.vue'
 import BuyerSidebar from '@/components/admin/BuyerSidebar.vue'
 import Topbar from '@/components/admin/Topbar.vue'
+import DemoBanner from '@/components/DemoBanner.vue'
 
 const isSidebarOpen = ref(false)
 
@@ -26,6 +27,7 @@ const isBuyerShell = computed(
     <BuyerSidebar v-if="isBuyerShell" :is-open="isSidebarOpen" @close="isSidebarOpen = false" />
     <Sidebar v-else :is-open="isSidebarOpen" @close="isSidebarOpen = false" />
     <div id="Content" class="flex flex-col flex-1 h-full min-w-0 overflow-hidden">
+      <DemoBanner />
       <!-- Topbar Container with padding to match design -->
       <div class="px-4 pt-0 shrink-0 md:px-6">
         <Topbar @toggle-sidebar="isSidebarOpen = !isSidebarOpen" />

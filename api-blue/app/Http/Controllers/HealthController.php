@@ -14,6 +14,9 @@ class HealthController extends Controller
             'timestamp' => now()->toIso8601String(),
             // Unset -> "undefined" rather than a stale hardcoded number.
             'version' => config('app.version') ?: ($this->deployedCommit() ?? 'undefined'),
+            // Public on purpose: clients show a demo banner while payments
+            // run on the Midtrans sandbox. The mode only, never a key.
+            'payment_mode' => config('midtrans.isProduction') ? 'production' : 'sandbox',
             'services' => [],
         ];
 

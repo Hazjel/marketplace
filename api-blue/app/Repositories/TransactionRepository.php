@@ -382,6 +382,29 @@ class TransactionRepository implements TransactionRepositoryInterface
             throw new Exception('Tidak bisa membeli dari toko sendiri.', 422);
         }
 
+        // Saldo Blukios may hold refunds of Midtrans sandbox payments, which
+        // are test money (security review F2): while the sandbox is on it
+        // cannot pay an order. Refunds into Saldo keep working.
+        if ($useBalance && ! config('midtrans.isProduction')) {
+            throw new Exception('Saldo Blukios tidak bisa dipakai: Blukios sedang dalam mode demo (pembayaran uji).', 422);
+        }
+
+        // The 50 kg cap on a product (incident 2026-12-10) is per unit, so
+        // quantity could still buy tonnes of shipping, which is paid to the
+        // seller (security review F5). Each order is one store's parcel.
+        foreach ($orders as $order) {
+            if ($this->totalWeightGrams($order['products']) > Product::MAX_WEIGHT_KG * 1000) {
+                throw new Exception('Berat total satu pesanan maksimal '.Product::MAX_WEIGHT_KG.' kg per toko. Kurangi jumlah barang atau pisahkan menjadi beberapa pesanan.', 422);
+            }
+        }
+
+        // One order per store, as the docblock says: two entries for the same
+        // store would each pass the cap above and together ship more.
+        $storeIds = array_map(fn (array $order) => $this->resolveStoreId($order['products']), $orders);
+        if (count(array_unique($storeIds)) < count($storeIds)) {
+            throw new Exception('Satu checkout hanya boleh berisi satu pesanan per toko. Gabungkan barang dari toko yang sama.', 422);
+        }
+
         DB::beginTransaction();
 
         // MongoDB (ProductVariantMongo) TIDAK ikut DB::beginTransaction()

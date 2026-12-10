@@ -56,7 +56,7 @@ class CheckoutTaxMoneyTest extends TestCase
             'store_id' => $store->id, 'product_category_id' => $category->id,
             'name' => 'P', 'slug' => 'p-tax-'.uniqid(),
             'description' => 'D', 'condition' => 'new',
-            'has_variants' => false, 'price' => 100_050, 'stock' => 10, 'weight' => 200,
+            'has_variants' => false, 'price' => 100_050, 'stock' => 10, 'weight' => 0.2,
         ]);
 
         $buyerUser = User::factory()->create();
@@ -105,7 +105,7 @@ class CheckoutTaxMoneyTest extends TestCase
             'store_id' => $store->id, 'product_category_id' => $category->id,
             'name' => 'P', 'slug' => 'p-full-'.uniqid(),
             'description' => 'D', 'condition' => 'new',
-            'has_variants' => false, 'price' => 100_050, 'stock' => 10, 'weight' => 200,
+            'has_variants' => false, 'price' => 100_050, 'stock' => 10, 'weight' => 0.2,
         ]);
 
         // 25% of 100_050 = 25_012.5 but capped at 20_000
