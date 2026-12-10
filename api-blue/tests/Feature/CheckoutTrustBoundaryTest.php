@@ -180,9 +180,40 @@ class CheckoutTrustBoundaryTest extends TestCase
             'shipping' => 'KURIR-PALSU',
             'shipping_type' => 'INSTAN',
             'shipping_cost' => 1,
-        ]))->assertStatus(500);
+        ]))
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Opsi pengiriman yang dipilih tidak tersedia. Silakan pilih ulang kurir.');
 
         $this->assertSame(0, Transaction::count());
+    }
+
+    public function test_a_store_without_a_shipping_origin_is_a_validation_error(): void
+    {
+        $this->store->update(['address_id' => '-']);
+
+        $this->checkout($this->payload())
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Alamat pengiriman atau alamat toko belum lengkap.');
+
+        $this->assertSame(0, Transaction::count());
+    }
+
+    public function test_a_failing_shipping_gateway_is_still_a_server_error(): void
+    {
+        // Only what the buyer can fix is 422; the ops 5xx alert must keep
+        // seeing a real failure.
+        $this->app->bind(ShippingGatewayInterface::class, fn () => new class extends FakeShippingGateway
+        {
+            public function calculateCosts(int $originId, int $destinationId, int $weightGrams, ?string $destinationCityName = null): array
+            {
+                throw new \RuntimeException('Komerce tidak menjawab');
+            }
+        });
+
+        $this->checkout($this->payload())->assertStatus(500);
+
+        $this->assertSame(0, Transaction::count());
+        $this->assertSame(10, $this->product->fresh()->stock);
     }
 
     public function test_products_from_two_different_stores_are_rejected(): void

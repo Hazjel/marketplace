@@ -2,6 +2,7 @@
 
 use App\Interfaces\EscrowRepositoryInterface;
 use App\Interfaces\TransactionRepositoryInterface;
+use App\Interfaces\WithdrawalRepositoryInterface;
 use App\Models\Transaction;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Database\Events\QueryExecuted;
@@ -50,6 +51,14 @@ try {
         'ship' => $repository->updateStatus($transactionId, ['delivery_status' => 'delivering', 'tracking_number' => 'JNE-RACE']),
         'release' => app(EscrowRepositoryInterface::class)
             ->release(Transaction::findOrFail($transactionId)),
+        // Here the id is the store balance's.
+        'withdraw' => app(WithdrawalRepositoryInterface::class)->create([
+            'store_balance_id' => $transactionId,
+            'amount' => 50000,
+            'bank_account_name' => 'Race',
+            'bank_account_number' => '1234567890',
+            'bank_name' => 'bni',
+        ]),
         default => throw new InvalidArgumentException('Unknown action'),
     };
 

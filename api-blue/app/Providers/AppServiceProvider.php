@@ -51,6 +51,14 @@ class AppServiceProvider extends ServiceProvider
             return Limit::perMinute(6)->by($request->ip());
         });
 
+        // Accounts created per client IP (nginx takes it from Cloudflare's
+        // CF-Connecting-IP). Only a sign-up that succeeded counts, so typos
+        // on the form do not lock a campus NAT out for the hour; attempts
+        // as such are still bounded by throttle:6,1 on the route group.
+        RateLimiter::for('register', function ($request) {
+            return Limit::perHour(5)->by($request->ip())->after(fn ($response) => $response->isSuccessful());
+        });
+
         RateLimiter::for('transaction', function ($request) {
             return Limit::perMinute(10)->by($request->user()?->id ?: $request->ip());
         });

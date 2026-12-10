@@ -57,7 +57,7 @@ class ProductPriceWholeRupiahTest extends TestCase
             'description' => 'desc',
             'price' => 10000,
             'stock' => 5,
-            'weight' => 100,
+            'weight' => 1,
             'condition' => 'new',
             'product_images' => [
                 ['image' => UploadedFile::fake()->image('p.jpg'), 'is_thumbnail' => true],

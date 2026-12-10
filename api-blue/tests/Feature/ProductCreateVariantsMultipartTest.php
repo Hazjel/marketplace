@@ -54,7 +54,7 @@ class ProductCreateVariantsMultipartTest extends TestCase
             'name' => 'Kaos Varian',
             'description' => 'desc',
             'condition' => 'new',
-            'weight' => '200',
+            'weight' => '2',
             'has_variants' => '1',
             'variants' => [
                 ['name' => 'Merah/S', 'price' => '100000', 'stock' => '4', 'variant_attributes' => ['Warna' => 'Merah', 'Ukuran' => 'S']],

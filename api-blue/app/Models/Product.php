@@ -23,6 +23,13 @@ class Product extends Model
     /** Upper bound for price and compare_at_price (Rp1 triliun): keeps the discount math in int range. */
     public const MAX_PRICE = 1_000_000_000_000;
 
+    /**
+     * Upper bound for weight, in kg. Shipping is quoted from it and paid to the
+     * seller, so a 100 kg product priced Rp1.000 produced Rp1.000.000 of
+     * "income" (incident 2026-12-10).
+     */
+    public const MAX_WEIGHT_KG = 50;
+
     protected $fillable = [
         'store_id',
         'product_category_id',

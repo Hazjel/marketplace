@@ -41,7 +41,7 @@ class ProductStoreRequest extends FormRequest
             'price' => 'required_without:variants|nullable|integer|min:0|max:'.Product::MAX_PRICE,
             // Display only; checkout always charges price.
             'compare_at_price' => ['nullable', 'integer', 'min:1', 'max:'.Product::MAX_PRICE, new CompareAtPrice],
-            'weight' => 'required|numeric|min:0|max:999.99',
+            'weight' => 'required|numeric|min:0|max:'.Product::MAX_WEIGHT_KG,
             'stock' => 'required_without:variants|nullable|integer|min:0',
             'product_images' => 'required|array',
             'product_images.*.image' => 'required|image|mimes:jpg,jpeg,png|max:2048',
@@ -61,6 +61,7 @@ class ProductStoreRequest extends FormRequest
     {
         return [
             'price.max' => 'Harga maksimal Rp1.000.000.000.000.',
+            'weight.max' => 'Berat maksimal '.Product::MAX_WEIGHT_KG.' kg (isi dalam kilogram, mis. 0.5 untuk 500 gram).',
             'variants.*.price.max' => 'Harga maksimal Rp1.000.000.000.000.',
             'compare_at_price.max' => 'Harga sebelum diskon maksimal Rp1.000.000.000.000.',
             'variants.*.compare_at_price.max' => 'Harga sebelum diskon maksimal Rp1.000.000.000.000.',

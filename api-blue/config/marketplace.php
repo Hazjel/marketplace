@@ -22,6 +22,14 @@ return [
     'min_withdrawal_amount' => (int) env('MIN_WITHDRAWAL_AMOUNT', 50000),
 
     /*
+     * Hari sejak dana pesanan dirilis ke saldo toko sampai dana itu boleh
+     * ditarik (WithdrawalRepository::create). Memberi waktu membatalkan hasil
+     * pesanan palsu sebelum uangnya keluar. 0 mematikan penahanan. Override
+     * via env WITHDRAWAL_HOLD_DAYS.
+     */
+    'withdrawal_hold_days' => max(0, (int) env('WITHDRAWAL_HOLD_DAYS', 3)),
+
+    /*
      * Hari kalender sejak dibayar sampai penjual wajib menginput resi; lewat
      * itu transaction:cancel-unshipped membatalkan dan merefund pesanan.
      * Minimal 1: env kosong/0/negatif tidak boleh membuat semua pesanan

@@ -4,7 +4,9 @@ namespace App\Repositories;
 
 use App\Interfaces\WithdrawalRepositoryInterface;
 use App\Models\StoreBalance;
+use App\Models\StoreBalanceHistory;
 use App\Models\Withdrawal;
+use Brick\Math\BigDecimal;
 use Exception;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
@@ -76,6 +78,29 @@ class WithdrawalRepository implements WithdrawalRepositoryInterface
                 );
             }
 
+            // Income released by a completed order may be withdrawn only
+            // after the hold, so a fake order (incident 2026-12-10) can be
+            // undone before its money leaves. Read under the balance lock
+            // above: EscrowRepository::release() takes the same lock before
+            // it writes its 'released' row.
+            $holdDays = (int) config('marketplace.withdrawal_hold_days');
+            $recent = $storeBalance->storeBalanceHistories()
+                ->where('type', StoreBalanceHistory::TYPE_RELEASED)
+                ->where('created_at', '>', now()->subDays($holdDays))
+                ->get(['amount', 'created_at']);
+            $held = BigDecimal::sum(BigDecimal::zero(), ...$recent->pluck('amount'));
+            $withdrawable = BigDecimal::max(BigDecimal::zero(), BigDecimal::of((string) $storeBalance->balance)->minus($held));
+
+            if ($withdrawable->isLessThan((string) $data['amount'])) {
+                throw new Exception(sprintf(
+                    'Rp %s dari pesanan yang baru selesai masih ditahan %d hari dan baru bisa ditarik seluruhnya pada %s WIB. Saldo yang bisa ditarik sekarang: Rp %s.',
+                    number_format($held->toFloat(), 0, ',', '.'),
+                    $holdDays,
+                    $recent->max('created_at')->copy()->addDays($holdDays)->format('d/m/Y H:i'),
+                    number_format($withdrawable->toFloat(), 0, ',', '.')
+                ), 422);
+            }
+
             $withdrawal = new Withdrawal;
             $withdrawal->store_balance_id = $data['store_balance_id'];
             $withdrawal->amount = $data['amount'];
@@ -104,7 +129,7 @@ class WithdrawalRepository implements WithdrawalRepositoryInterface
             return $withdrawal;
         } catch (Exception $e) {
             DB::rollBack();
-            throw new Exception($e->getMessage());
+            throw new Exception($e->getMessage(), (int) $e->getCode());
         }
     }
 

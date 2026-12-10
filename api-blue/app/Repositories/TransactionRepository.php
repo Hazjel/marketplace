@@ -228,7 +228,7 @@ class TransactionRepository implements TransactionRepositoryInterface
         $destinationId = (int) ($data['address_id'] ?? 0);
 
         if ($originId <= 0 || $destinationId <= 0) {
-            throw new Exception('Alamat pengiriman atau alamat toko belum lengkap.');
+            throw new Exception('Alamat pengiriman atau alamat toko belum lengkap.', 422);
         }
 
         $couriers = $this->shippingGateway->calculateCosts(
@@ -249,7 +249,7 @@ class TransactionRepository implements TransactionRepositoryInterface
 
         // Gagal di sini lebih baik daripada diam-diam memakai angka kiriman
         // client: kalau opsinya tidak ada, harganya tidak bisa dipertanggungjawabkan.
-        throw new Exception('Opsi pengiriman yang dipilih tidak tersedia. Silakan pilih ulang kurir.');
+        throw new Exception('Opsi pengiriman yang dipilih tidak tersedia. Silakan pilih ulang kurir.', 422);
     }
 
     /**
@@ -373,6 +373,15 @@ class TransactionRepository implements TransactionRepositoryInterface
      */
     public function checkout(array $orders, bool $useBalance = false): Collection
     {
+        // A seller buying from their own store pays the price and the
+        // shipping into a balance they withdraw themselves (incident
+        // 2026-12-10). Every order of the cart is checked here, before any
+        // row, stock change or payment exists.
+        $productIds = array_merge(...array_map(fn (array $order) => array_column($order['products'], 'product_id'), $orders));
+        if (Product::whereIn('id', $productIds)->whereIn('store_id', Store::where('user_id', Auth::id())->select('id'))->exists()) {
+            throw new Exception('Tidak bisa membeli dari toko sendiri.', 422);
+        }
+
         DB::beginTransaction();
 
         // MongoDB (ProductVariantMongo) TIDAK ikut DB::beginTransaction()
