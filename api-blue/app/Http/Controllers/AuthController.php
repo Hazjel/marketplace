@@ -7,6 +7,7 @@ use App\Http\Requests\LoginStoreRequest;
 use App\Http\Requests\RegisterStoreRequest;
 use App\Http\Resources\UserResource;
 use App\Interfaces\AuthRepositoryInterface;
+use App\Models\PersonalAccessToken;
 use App\Models\User;
 use Illuminate\Auth\Events\Registered;
 use Illuminate\Http\Request;
@@ -160,7 +161,13 @@ class AuthController extends Controller
         // Cache::pull di endpoint exchange nanti = atomic get+delete, jadi
         // token ini otomatis one-time-use. TTL pendek (30 detik) cukup untuk
         // sekali redirect browser, bukan disimpan lama seperti token sesi biasa.
-        Cache::put("sso_exchange_{$rawToken}", Auth::id(), now()->addSeconds(30));
+        // The code remembers the session that minted it: ssoExchange refuses
+        // it once that session is revoked (logout, password reset, the Google
+        // takeover guard), so a code cannot outlive a revocation.
+        Cache::put("sso_exchange_{$rawToken}", [
+            'user_id' => Auth::id(),
+            'token_id' => PersonalAccessToken::findToken((string) $request->bearerToken())?->getKey(),
+        ], now()->addSeconds(30));
 
         return ResponseHelper::jsonResponse(true, 'success', ['exchange_token' => $rawToken], 200);
     }
@@ -177,15 +184,15 @@ class AuthController extends Controller
             'exchange_token' => 'required|string',
         ]);
 
-        $userId = Cache::pull("sso_exchange_{$request->exchange_token}");
+        $context = Cache::pull("sso_exchange_{$request->exchange_token}");
 
-        if (! $userId) {
+        if (! is_array($context)) {
             return ResponseHelper::jsonResponse(false, 'Token SSO tidak valid atau sudah kedaluwarsa.', null, 401);
         }
 
-        $user = User::find($userId);
+        $user = User::find($context['user_id']);
 
-        if (! $user) {
+        if (! $user || ! $user->tokens()->whereKey($context['token_id'])->exists()) {
             return ResponseHelper::jsonResponse(false, 'Token SSO tidak valid atau sudah kedaluwarsa.', null, 401);
         }
 

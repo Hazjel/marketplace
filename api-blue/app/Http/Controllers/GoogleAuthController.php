@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Helpers\ResponseHelper;
 use App\Http\Resources\UserResource;
+use App\Models\DeviceToken;
 use App\Models\User;
 use GuzzleHttp\Exception\ConnectException;
 use Illuminate\Http\Request;
@@ -110,6 +111,16 @@ class GoogleAuthController extends Controller
                     $user->save();
                     $user->assignRole('buyer');
                     $user->buyer()->create(['phone_number' => null]);
+                } elseif ($user->email_verified_at === null) {
+                    // Nobody has proved this mailbox yet, so whoever registered
+                    // the account may not own it (security review F1). Google
+                    // just proved who does: end every session, password and
+                    // push device set up before now, then let the owner in.
+                    $user->tokens()->delete();
+                    DeviceToken::where('user_id', $user->id)->delete();
+                    $user->password = bcrypt(Str::random(40));
+                    $user->email_verified_at = now();
+                    $user->save();
                 }
 
                 return $user;
