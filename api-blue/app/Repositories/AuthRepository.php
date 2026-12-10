@@ -75,7 +75,7 @@ class AuthRepository implements AuthRepositoryInterface
 
         // Lockout per-IP: ambang lebih longgar (20x) supaya NAT bersama tidak
         // gampang kena, tapi brute force lintas-akun dari satu IP tetap tertahan.
-        $ip = request()->ip() ?? 'unknown';
+        $ip = self::clientNetwork();
         $ipLockKey = 'login_ip_locked_'.md5($ip);
         $ipAttemptsKey = 'login_ip_attempts_'.md5($ip);
 
@@ -147,7 +147,31 @@ class AuthRepository implements AuthRepositoryInterface
 
     private static function loginPairHash(string $email): string
     {
-        return md5(strtolower($email).'|'.(request()->ip() ?? 'unknown').'|'.Cache::get(self::loginGenerationKey($email), 0));
+        return md5(strtolower($email).'|'.self::clientNetwork().'|'.Cache::get(self::loginGenerationKey($email), 0));
+    }
+
+    /**
+     * Klien sebagaimana dihitung oleh kunci login: alamat IPv4 apa adanya, sedangkan
+     * alamat IPv6 dihitung per prefiks /64. Satu pelanggan IPv6 menguasai seluruh
+     * /64-nya, jadi kalau dihitung per alamat ia cukup berganti alamat untuk
+     * mendapat jatah tebakan baru.
+     */
+    private static function clientNetwork(): string
+    {
+        $ip = request()->ip() ?? 'unknown';
+        $packed = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) ? inet_pton($ip) : false;
+
+        if ($packed === false) {
+            return $ip;
+        }
+
+        // IPv4 yang ditulis sebagai IPv6 (::ffff:203.0.113.9) tetap satu alamat
+        // IPv4, bukan anggota satu /64 bersama semua alamat IPv4 lain.
+        if (str_starts_with($packed, str_repeat("\0", 10)."\xff\xff")) {
+            return (string) inet_ntop(substr($packed, 12));
+        }
+
+        return inet_ntop(substr($packed, 0, 8).str_repeat("\0", 8)).'/64';
     }
 
     private static function loginGenerationKey(string $email): string

@@ -158,6 +158,56 @@ class LoginLockoutTest extends TestCase
         $this->login(self::ATTACKER_IP, 'Password123', 'lain@gmail.com')->assertStatus(429);
     }
 
+    public function test_ipv6_addresses_of_one_64_prefix_share_the_five_guesses(): void
+    {
+        // One IPv6 customer owns a whole /64 and can use a new address for
+        // every request.
+        foreach (range(1, 5) as $n) {
+            $this->login("2001:db8:1:2::{$n}", 'salah-'.$n)->assertStatus(401);
+        }
+
+        $this->login('2001:db8:1:2:aaaa:bbbb:cccc:dddd', 'Password123')->assertStatus(429);
+    }
+
+    public function test_another_ipv6_64_prefix_has_its_own_five_guesses(): void
+    {
+        foreach (range(1, 5) as $n) {
+            $this->login("2001:db8:1:2::{$n}", 'salah-'.$n)->assertStatus(401);
+        }
+
+        // The neighbouring /64: another customer.
+        $this->login('2001:db8:1:3::1', 'Password123')->assertStatus(200);
+    }
+
+    public function test_ipv6_addresses_of_one_64_prefix_share_the_twenty_misses_across_accounts(): void
+    {
+        foreach (range(1, 20) as $n) {
+            $this->login("2001:db8:1:2::{$n}", 'salah', "korban{$n}@gmail.com")->assertStatus(401);
+        }
+
+        $this->login('2001:db8:1:2::ffff', 'Password123')->assertStatus(429);
+        $this->login('2001:db8:1:3::ffff', 'Password123')->assertStatus(200);
+    }
+
+    public function test_neighbouring_ipv4_addresses_do_not_share_guesses(): void
+    {
+        $this->fiveWrongPasswordsFrom('203.0.113.9');
+
+        $this->login('203.0.113.10', 'Password123')->assertStatus(200);
+    }
+
+    public function test_an_ipv4_address_written_as_ipv6_is_still_one_address(): void
+    {
+        $this->fiveWrongPasswordsFrom('::ffff:203.0.113.9');
+
+        // Mapped IPv4 addresses all sit in one /64; they are not one client.
+        $this->login('::ffff:203.0.113.10', 'Password123')->assertStatus(200);
+        Auth::forgetGuards();
+        // And the mapped form is the same client as the plain form.
+        $this->travel(61)->seconds();
+        $this->login('203.0.113.9', 'Password123')->assertStatus(429);
+    }
+
     public function test_one_ip_guessing_across_accounts_is_still_locked_after_twenty_misses(): void
     {
         foreach (range(1, 20) as $n) {
