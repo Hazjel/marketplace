@@ -3,8 +3,10 @@
 use App\Models\Transaction;
 use Illuminate\Support\Facades\Broadcast;
 
+// Ids are UUIDs: (int) kept only their leading digits, which most users
+// share, so anyone passed as anyone.
 Broadcast::channel('App.Models.User.{id}', function ($user, $id) {
-    return (int) $user->id === (int) $id;
+    return (string) $user->id === (string) $id;
 });
 Broadcast::channel('chat.{id}', function ($user, $id) {
     return (string) $user->id === (string) $id;
