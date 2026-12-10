@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Helpers\ResponseHelper;
 use App\Models\Address;
 use Exception;
 use Illuminate\Http\Request;
@@ -26,13 +27,13 @@ class AddressController extends Controller
     public function store(Request $request)
     {
         $validated = $request->validate([
-            'label' => 'required|string',
-            'recipient_name' => 'required|string',
-            'phone' => 'required|string',
-            'address' => 'required|string',
-            'city' => 'required|string',
-            'city_id' => 'required|string',
-            'postal_code' => 'required|string',
+            'label' => 'required|string|max:255',
+            'recipient_name' => 'required|string|max:255',
+            'phone' => 'required|string|max:255',
+            'address' => 'required|string|max:1000',
+            'city' => 'required|string|max:255',
+            'city_id' => 'required|string|max:255',
+            'postal_code' => 'required|string|max:255',
             'latitude' => 'nullable|numeric|between:-90,90',
             'longitude' => 'nullable|numeric|between:-180,180',
             'is_primary' => 'boolean',
@@ -64,7 +65,7 @@ class AddressController extends Controller
         } catch (Exception $e) {
             DB::rollBack();
 
-            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 500);
+            return ResponseHelper::exceptionResponse($e);
         }
     }
 
@@ -73,13 +74,13 @@ class AddressController extends Controller
         $address = Address::where('user_id', Auth::id())->findOrFail($id);
 
         $validated = $request->validate([
-            'label' => 'required|string',
-            'recipient_name' => 'required|string',
-            'phone' => 'required|string',
-            'address' => 'required|string',
-            'city' => 'required|string',
-            'city_id' => 'required|string',
-            'postal_code' => 'required|string',
+            'label' => 'required|string|max:255',
+            'recipient_name' => 'required|string|max:255',
+            'phone' => 'required|string|max:255',
+            'address' => 'required|string|max:1000',
+            'city' => 'required|string|max:255',
+            'city_id' => 'required|string|max:255',
+            'postal_code' => 'required|string|max:255',
             'latitude' => 'nullable|numeric|between:-90,90',
             'longitude' => 'nullable|numeric|between:-180,180',
             'is_primary' => 'boolean',
@@ -102,7 +103,7 @@ class AddressController extends Controller
         } catch (Exception $e) {
             DB::rollBack();
 
-            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 500);
+            return ResponseHelper::exceptionResponse($e);
         }
     }
 
