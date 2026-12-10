@@ -78,8 +78,18 @@ class User extends Authenticatable implements MustVerifyEmail
             'name' => $this->name,
             'username' => $this->username,
             'profile_picture' => $this->profile_picture,
-            'last_seen_at' => $this->last_seen_at,
+            'last_seen_at' => $this->showsOnlineStatus() ? $this->last_seen_at : null,
         ];
+    }
+
+    /**
+     * The privacy setting "show online status"; on unless the user turned it off.
+     */
+    public function showsOnlineStatus(): bool
+    {
+        $prefs = $this->getAttribute('privacy_prefs');
+
+        return ! is_array($prefs) || ($prefs['show_online_status'] ?? true) !== false;
     }
 
     /**

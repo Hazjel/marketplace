@@ -172,6 +172,7 @@ export const useChatStore = defineStore('chat', {
     },
 
     leavePresenceChannel() {
+      this.onlineUsers = []
       import('@/plugins/echo').then(({ default: echo }) => {
         echo.leave('online')
       })

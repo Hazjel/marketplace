@@ -28,8 +28,11 @@ Broadcast::channel('transaction.{id}', function ($user, $id) {
     return $isOwningBuyer || $isOwningStore || $isAdmin;
 });
 
+// Being a member of this channel is what clients show as "Online", so a user
+// who hides their online status is not let in at all (and so does not see who
+// else is online either).
 Broadcast::channel('online', function ($user) {
-    if (auth()->check()) {
+    if (auth()->check() && $user->showsOnlineStatus()) {
         return ['id' => $user->id, 'name' => $user->name, 'avatar' => $user->profile_picture, 'last_seen_at' => $user->last_seen_at];
     }
 });
