@@ -43,6 +43,9 @@ class DemoModeTest extends TestCase
 
     public int $snapCalls = 0;
 
+    /** Shipping quotes asked of the gateway: a refused checkout must not get that far. */
+    public int $quotes = 0;
+
     private User $seller;
 
     private StoreBalance $storeBalance;
@@ -82,7 +85,20 @@ class DemoModeTest extends TestCase
 
             public function expirePayment(string $orderId): void {}
         });
-        $this->app->bind(ShippingGatewayInterface::class, fn () => new FakeShippingGateway);
+        $this->app->instance(ShippingGatewayInterface::class, new class($this) extends FakeShippingGateway
+        {
+            public function __construct(private DemoModeTest $test)
+            {
+                parent::__construct();
+            }
+
+            public function calculateCosts(int $originId, int $destinationId, int $weightGrams, ?string $destinationCityName = null): array
+            {
+                $this->test->quotes++;
+
+                return parent::calculateCosts($originId, $destinationId, $weightGrams, $destinationCityName);
+            }
+        });
 
         $this->seller = User::factory()->create();
         $this->seller->assignRole('store');
@@ -222,6 +238,7 @@ class DemoModeTest extends TestCase
 
         $this->assertSame(0, Transaction::count(), 'tidak boleh ada pesanan');
         $this->assertSame(0, $this->snapCalls, 'Midtrans tidak boleh dipanggil');
+        $this->assertSame(0, $this->quotes, 'ongkir tidak boleh dihitung');
         $this->assertSame(5, $this->product->fresh()->stock);
         $this->assertSame(200_000, $this->saldo());
         $this->assertSame(0, BuyerBalanceHistory::where('type', BuyerBalanceHistory::TYPE_PAYMENT)->count());
