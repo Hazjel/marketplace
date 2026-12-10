@@ -62,3 +62,22 @@ describe('ProductEdit submit', () => {
     expect(body.variants).toHaveLength(1)
   })
 })
+
+describe('ProductEdit weight field', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    get.mockReset().mockImplementation(async (url) => ({
+      data: { data: url.startsWith('product/') ? structuredClone(stored) : [] }
+    }))
+  })
+
+  it('shows the weight unit as kilograms, as the API takes it', async () => {
+    const wrapper = mount(ProductEdit, { global: { stubs: ['RouterLink'] } })
+    await flushPromises()
+
+    const field = wrapper.findAll('div').find((div) => div.text().startsWith('Berat Produk'))
+
+    expect(field.text()).toContain('KG')
+    expect(wrapper.text()).not.toMatch(/gram/i)
+  })
+})

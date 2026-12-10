@@ -55,12 +55,6 @@ class StoreResource extends JsonResource
             return new UserResource($owner);
         }
 
-        return [
-            'id' => $owner->id,
-            'name' => $owner->name,
-            'username' => $owner->username,
-            'profile_picture' => $owner->profile_picture,
-            'last_seen_at' => $owner->last_seen_at,
-        ];
+        return $owner->publicProfile();
     }
 }

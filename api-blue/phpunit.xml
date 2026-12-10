@@ -18,6 +18,10 @@
         </include>
     </source>
     <php>
+        <!-- The CI image has no php.ini, so PHP's default of 128M applied, and
+             the suite had grown to just under it: with a few more test files
+             JsonKeyLimitTest (31 MB of JSON keys at once) ran out of memory. -->
+        <ini name="memory_limit" value="256M"/>
         <env name="APP_ENV" value="testing"/>
         <env name="APP_MAINTENANCE_DRIVER" value="file"/>
         <env name="BCRYPT_ROUNDS" value="4"/>

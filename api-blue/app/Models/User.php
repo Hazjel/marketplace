@@ -65,6 +65,36 @@ class User extends Authenticatable implements MustVerifyEmail
     }
 
     /**
+     * What any other user may see of this one: a store's owner on the
+     * storefront, the other party of a chat. Never the email, the
+     * preferences or the rest of the record.
+     *
+     * @return array{id: string, name: string, username: ?string, profile_picture: ?string, last_seen_at: mixed}
+     */
+    public function publicProfile(): array
+    {
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'username' => $this->username,
+            'profile_picture' => $this->profile_picture,
+            'last_seen_at' => $this->showsOnlineStatus() ? $this->last_seen_at : null,
+        ];
+    }
+
+    /**
+     * The privacy setting "show online status"; on unless the user turned it off.
+     */
+    public function showsOnlineStatus(): bool
+    {
+        $prefs = (array) $this->getAttribute('privacy_prefs');
+
+        // Read as a boolean, not compared with false: a 0 or "0" stored by an
+        // older save means off too. Never saved, or no such key, means on.
+        return filter_var($prefs['show_online_status'] ?? true, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE) !== false;
+    }
+
+    /**
      * The attributes that are mass assignable.
      *
      * @var list<string>

@@ -346,7 +346,11 @@ Route::middleware('auth:sanctum')->group(function () {
         ChatController::class,
         'getMessages',
     ]);
-    Route::post('chat/send', [
+    // Per user (the group is behind auth:sanctum): one account could flood a
+    // seller, the messages table and the queue without any limit. "chat"
+    // gives it a counter of its own: the unprefixed throttles of a user all
+    // share one, so a lively chat would use up the 10 a minute of checkout.
+    Route::middleware('throttle:30,1,chat')->post('chat/send', [
         ChatController::class,
         'sendMessage',
     ]);
@@ -354,7 +358,8 @@ Route::middleware('auth:sanctum')->group(function () {
 
 // Auth routes
 Route::middleware('throttle:6,1')->group(function () {
-    Route::post('register', [AuthController::class, 'register'])->middleware('throttle:register');
+    // The hourly sign-up limit per IP is in AuthController::register.
+    Route::post('register', [AuthController::class, 'register']);
     Route::post('login', [AuthController::class, 'login']);
 });
 

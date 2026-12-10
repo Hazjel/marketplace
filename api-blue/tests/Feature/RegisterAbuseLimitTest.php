@@ -8,6 +8,7 @@ use Database\Seeders\RoleSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
 use Tests\TestCase;
 
 /**
@@ -78,6 +79,62 @@ class RegisterAbuseLimitTest extends TestCase
         $this->travel(2)->minutes();
 
         $this->register('orang@gmail.com')->assertStatus(200);
+    }
+
+    public function test_a_sign_up_arriving_while_the_fifth_is_being_created_is_refused(): void
+    {
+        foreach (range(1, 4) as $n) {
+            $this->register("orang{$n}@gmail.com")->assertStatus(200);
+        }
+        $this->travel(2)->minutes();
+
+        // The moment the fifth account is about to be written: a parallel
+        // request arriving now must find the fifth place already taken.
+        // Counting after the response let it through.
+        $sixth = null;
+        User::creating(function (User $user) use (&$sixth) {
+            if ($user->email === 'orang5@gmail.com') {
+                $fifthRequest = request();
+                $sixth = $this->register('orang6@gmail.com');
+                $this->app->instance('request', $fifthRequest);
+            }
+        });
+
+        $this->register('orang5@gmail.com')->assertStatus(200);
+
+        $this->assertNotNull($sixth);
+        $sixth->assertStatus(429);
+        $this->assertSame(5, User::count());
+        $this->assertSame(0, User::where('email', 'orang6@gmail.com')->count());
+    }
+
+    public function test_a_sign_up_that_fails_gives_its_place_back(): void
+    {
+        foreach (range(1, 4) as $n) {
+            $this->register("orang{$n}@gmail.com")->assertStatus(200);
+        }
+        $this->travel(2)->minutes();
+
+        User::creating(function (User $user) {
+            if ($user->email === 'gagal@gmail.com') {
+                throw new RuntimeException('database down');
+            }
+        });
+        $this->register('gagal@gmail.com')->assertStatus(500);
+        $this->assertSame(4, User::count());
+
+        $this->register('orang5@gmail.com')->assertStatus(200);
+        $this->register('orang6@gmail.com')->assertStatus(429);
+    }
+
+    public function test_a_refused_sign_up_says_when_to_try_again(): void
+    {
+        $this->registerFive();
+
+        $response = $this->register('orang6@gmail.com')->assertStatus(429);
+
+        // Two of the sixty minutes have passed, and the seconds the test took.
+        $this->assertEqualsWithDelta(58 * 60, (int) $response->headers->get('Retry-After'), 10);
     }
 
     /** @return array<string, array{string}> */

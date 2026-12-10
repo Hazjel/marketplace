@@ -25,12 +25,7 @@ class ChatController extends Controller
                 return ResponseHelper::jsonResponse(false, 'User not found', null, 404);
             }
 
-            return ResponseHelper::jsonResponse(true, 'User info fetched successfully', [
-                'id' => $user->id,
-                'name' => $user->name,
-                'profile_picture' => $user->profile_picture ? asset('storage/'.$user->profile_picture) : null,
-                'last_seen_at' => $user->last_seen_at,
-            ], 200);
+            return ResponseHelper::jsonResponse(true, 'User info fetched successfully', $user->publicProfile(), 200);
 
         } catch (\Exception $e) {
             return ResponseHelper::exceptionResponse($e);
@@ -68,7 +63,7 @@ class ChatController extends Controller
     {
         $request->validate([
             'receiver_id' => 'required|exists:users,id',
-            'message' => 'required|string',
+            'message' => 'required|string|max:2000',
         ]);
 
         try {

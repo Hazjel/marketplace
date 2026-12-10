@@ -24,20 +24,20 @@ class CheckoutRequest extends FormRequest
     {
         return [
             'address_id' => 'required|integer',
-            'address' => 'required|string',
-            'city' => 'required|string',
-            'postal_code' => 'required|string',
+            'address' => 'required|string|max:1000',
+            'city' => 'required|string|max:255',
+            'postal_code' => 'required|string|max:255',
             'dest_latitude' => 'nullable|numeric|between:-90,90',
             'dest_longitude' => 'nullable|numeric|between:-180,180',
             // Pay with Saldo Blukios first; absent (older clients) means no.
             'use_balance' => 'sometimes|boolean',
             'orders' => 'required|array|min:1|max:10',
-            'orders.*.shipping' => 'required|string',
-            'orders.*.shipping_type' => 'required|string',
-            'orders.*.voucher_code' => 'nullable|string|exists:vouchers,code',
+            'orders.*.shipping' => 'required|string|max:255',
+            'orders.*.shipping_type' => 'required|string|max:255',
+            'orders.*.voucher_code' => 'nullable|string|max:255|exists:vouchers,code',
             'orders.*.products' => 'required|array|min:1',
             'orders.*.products.*.product_id' => 'required|exists:products,id',
-            'orders.*.products.*.variant_id' => 'nullable|string',
+            'orders.*.products.*.variant_id' => 'nullable|string|max:255',
             'orders.*.products.*.qty' => 'required|integer|min:1',
         ];
     }

@@ -10,14 +10,18 @@ use App\Interfaces\AuthRepositoryInterface;
 use App\Models\PersonalAccessToken;
 use App\Models\User;
 use Illuminate\Auth\Events\Registered;
+use Illuminate\Http\Exceptions\ThrottleRequestsException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 
 class AuthController extends Controller
 {
+    private const SIGNUPS_PER_IP_PER_HOUR = 5;
+
     private AuthRepositoryInterface $authRepository;
 
     public function __construct(AuthRepositoryInterface $authRepository)
@@ -27,6 +31,22 @@ class AuthController extends Controller
 
     public function register(RegisterStoreRequest $request)
     {
+        // Accounts created per client IP per hour (nginx takes the IP from
+        // Cloudflare's CF-Connecting-IP). The place is taken here, with one
+        // atomic increment, before the account exists: the throttle
+        // middleware checks first and counts after the response, so a burst
+        // of parallel sign-ups all passed the check before any was counted.
+        // Only a valid sign-up gets this far, so typos on the form do not
+        // lock a campus NAT out for the hour, and one that fails gives its
+        // place back. Attempts as such are bounded by throttle:6,1 on the
+        // route group.
+        $slot = 'register:'.$request->ip();
+        if (RateLimiter::hit($slot, 3600) > self::SIGNUPS_PER_IP_PER_HOUR) {
+            throw new ThrottleRequestsException('Too Many Attempts.', null, [
+                'Retry-After' => RateLimiter::availableIn($slot),
+            ]);
+        }
+
         $request = $request->validated();
 
         try {
@@ -44,6 +64,11 @@ class AuthController extends Controller
 
             return ResponseHelper::jsonResponse(true, 'Registrasi Berhasil', new UserResource($user), 200);
         } catch (\Exception $e) {
+            // Only when no account came of it; a failure after that (the
+            // Registered listeners) keeps the place taken.
+            if (! isset($user)) {
+                RateLimiter::decrement($slot, 3600);
+            }
             Log::error('Register failed', ['error' => $e->getMessage()]);
 
             return ResponseHelper::jsonResponse(false, 'Registrasi gagal. Silakan coba lagi.', null, 500);
